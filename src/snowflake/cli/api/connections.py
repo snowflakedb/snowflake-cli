@@ -19,6 +19,7 @@ import logging
 import re
 import threading
 import warnings
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, fields, replace
 from hashlib import sha256
 from pathlib import Path
@@ -374,13 +375,21 @@ class OpenConnectionCache:
         return key in self.connections
 
     def _insert(self, key: str, ctx: ConnectionContext):
+        from snowflake.cli.api.cli_global_context import get_cli_context
+
+        on_main_thread = threading.current_thread() is threading.main_thread()
         try:
             # N.B. build_connection ultimately calls connect_to_snowflake, which
             # interpolates in connection dicts (from config) and environment variables.
             # This means that we could return a stale (incorrect) connection for the
             # given ConnectionContext if get_env_value or get_connection_dict would
             # have returned different values (i.e. env / config have changed).
-            self.connections[key] = ctx.build_connection()
+            with (
+                get_cli_context().metrics.span("core.connection.open")
+                if on_main_thread
+                else nullcontext()
+            ):
+                self.connections[key] = ctx.build_connection()
         except Exception as exc:
             # Log the credential-redacted repr (not raw credentials) plus the
             # opaque hash fingerprint, so the debug log (persisted to

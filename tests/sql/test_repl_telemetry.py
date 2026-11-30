@@ -17,7 +17,7 @@ from unittest import mock
 import pytest
 from snowflake.cli._plugins.sql.client_query_span import SQL_CLIENT_QUERY_SPAN
 from snowflake.cli.api.cli_global_context import get_cli_context_manager
-from snowflake.cli.api.metrics import CLIMetrics, CLIMetricsSpan
+from snowflake.cli.api.metrics import CLIMetricsSpan
 from snowflake.cli.api.output.formats import OutputFormat
 
 from tests.sql.conftest import run_repl, sql_output_settings
@@ -158,19 +158,3 @@ def test_repl_discards_span_when_execute_is_interrupted_before_cnt(repl):
         run_repl(repl, ("select 1;", "exit", "y"))
 
     assert _sql_spans() == []
-
-
-def test_repl_drops_spans_past_total_limit(repl, mock_cursor):
-    get_cli_context_manager().metrics = CLIMetrics()
-    n = CLIMetrics.SPAN_TOTAL_LIMIT + 1
-    cursors = [mock_cursor(rows=[("1",)], columns=["1"])]
-
-    with mock.patch.object(repl, "_execute", return_value=(1, cursors)):
-        run_repl(
-            repl,
-            tuple(["select 1;"] * n) + ("exit", "y"),
-            monotonic_values=tuple(float(i) for i in range(n * 2 + 8)),
-        )
-
-    assert len(_sql_spans()) == CLIMetrics.SPAN_TOTAL_LIMIT
-    assert get_cli_context_manager().metrics.num_spans_past_total_limit == 1

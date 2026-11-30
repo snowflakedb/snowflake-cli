@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from typing import Dict, Literal, Optional, TextIO
 
@@ -36,6 +37,7 @@ from snowflake.cli._app.constants import (
 )
 from snowflake.cli._app.telemetry import bind_connection_auth_type, command_info
 from snowflake.cli._plugins.auth.oidc.manager import OidcManager
+from snowflake.cli.api.cli_global_context import get_cli_context
 from snowflake.cli.api.config import (
     get_connection_dict,
     get_env_value,
@@ -259,12 +261,18 @@ def connect_to_snowflake(
     connection_name: Optional[str] = None,
     **overrides,
 ) -> SnowflakeConnection:
-    connection_parameters = resolve_connection_parameters(
-        temporary_connection=temporary_connection,
-        connection_name=connection_name,
-        **overrides,
-    )
-    update_connection_details_with_private_key(connection_parameters)
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    with (
+        get_cli_context().metrics.span("core.connection.resolve_params")
+        if on_main_thread
+        else contextlib.nullcontext()
+    ):
+        connection_parameters = resolve_connection_parameters(
+            temporary_connection=temporary_connection,
+            connection_name=connection_name,
+            **overrides,
+        )
+        update_connection_details_with_private_key(connection_parameters)
 
     if mfa_passcode:
         connection_parameters["passcode"] = mfa_passcode
@@ -282,7 +290,12 @@ def connect_to_snowflake(
         and connection_parameters.get("workload_identity_provider", "").upper()
         == ApiFederatedAuthenticationType.OIDC.value
     ):
-        _maybe_update_oidc_token(connection_parameters)
+        with (
+            get_cli_context().metrics.span("core.connection.oidc_token")
+            if on_main_thread
+            else contextlib.nullcontext()
+        ):
+            _maybe_update_oidc_token(connection_parameters)
 
     if enable_diag:
         connection_parameters["enable_connection_diag"] = enable_diag
@@ -317,6 +330,9 @@ def connect_to_snowflake(
         with (
             contextlib.redirect_stdout(silent_stdout),
             contextlib.redirect_stderr(silent_stderr),
+            get_cli_context().metrics.span("core.connection.authenticate")
+            if on_main_thread
+            else contextlib.nullcontext(),
         ):
             connection = snowflake.connector.connect(
                 application=command_info(),

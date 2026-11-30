@@ -435,6 +435,8 @@ def span_call_errors(
         "core.project.validate",
         "core.connection.open",
         "core.connection.resolve_params",
+        "core.connection.oidc_token",
+        "core.connection.authenticate",
         "core.output.render",
         "bundle",
         "sql.client_query",
