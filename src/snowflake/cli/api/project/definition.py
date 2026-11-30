@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 from typing import List, Optional
 
@@ -50,27 +51,28 @@ def _get_merged_definitions(
     if len(spaths) == 0:
         return None
 
-    loader = yaml.BaseLoader
-    loader.add_constructor(
-        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_duplicates_constructor
-    )
-    loader.add_constructor("!override", _override_tag)
+    with get_cli_context().metrics.span("core.project.read"):
+        loader = yaml.BaseLoader
+        loader.add_constructor(
+            yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_duplicates_constructor
+        )
+        loader.add_constructor("!override", _override_tag)
 
-    with spaths[0].open(
-        "r", read_file_limit_mb=DEFAULT_SIZE_LIMIT_MB, encoding=encoding
-    ) as base_yml:
-        definition = yaml.load(base_yml.read(), Loader=loader) or {}
-
-    for override_path in spaths[1:]:
-        with override_path.open(
+        with spaths[0].open(
             "r", read_file_limit_mb=DEFAULT_SIZE_LIMIT_MB, encoding=encoding
-        ) as override_yml:
-            overrides = (
-                yaml.load(override_yml.read(), Loader=yaml.loader.BaseLoader) or {}
-            )
-            deep_merge_dicts(definition, overrides)
+        ) as base_yml:
+            definition = yaml.load(base_yml.read(), Loader=loader) or {}
 
-    return definition
+        for override_path in spaths[1:]:
+            with override_path.open(
+                "r", read_file_limit_mb=DEFAULT_SIZE_LIMIT_MB, encoding=encoding
+            ) as override_yml:
+                overrides = (
+                    yaml.load(override_yml.read(), Loader=yaml.loader.BaseLoader) or {}
+                )
+                deep_merge_dicts(definition, overrides)
+
+        return definition
 
 
 def load_project(
@@ -88,11 +90,16 @@ def load_project(
     When ``None`` the encoding falls back to the ``cli.encoding.file_io``
     setting / platform default (see ``SecurePath.open``).
     """
-    merged_definitions = _get_merged_definitions(paths, encoding=encoding)
-    if render_templates:
-        return render_definition_template(merged_definitions, context_overrides or {})
-    else:
-        return raw_project_properties(merged_definitions)
+    with (
+        get_cli_context().metrics.span("core.project.load") if paths else nullcontext()
+    ):
+        merged_definitions = _get_merged_definitions(paths, encoding=encoding)
+        if render_templates:
+            return render_definition_template(
+                merged_definitions, context_overrides or {}
+            )
+        else:
+            return raw_project_properties(merged_definitions)
 
 
 def default_app_package(project_name: str):

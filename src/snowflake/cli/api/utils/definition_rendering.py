@@ -291,7 +291,8 @@ def _add_defaults_to_definition(original_definition: Definition) -> Definition:
     with context({"skip_validation_on_templates": True}):
         # pass a flag to Pydantic to skip validation for templated scalars
         # populate the defaults
-        project_definition = build_project_definition(**original_definition)
+        with get_cli_context().metrics.span("core.project.validate"):
+            project_definition = build_project_definition(**original_definition)
 
     definition_with_defaults = project_definition.model_dump(
         exclude_none=True, warnings=False, by_alias=True
@@ -355,49 +356,54 @@ def render_definition_template(
             # also warn on Exception, as it means the user is incorrectly attempting to use templating
             _template_version_warning()
 
-        project_definition = build_project_definition(**definition)
+        with get_cli_context().metrics.span("core.project.validate"):
+            project_definition = build_project_definition(**definition)
         project_context = {CONTEXT_KEY: definition}
         project_context[CONTEXT_KEY]["env"] = environment_overrides
         return ProjectProperties(project_definition, project_context)
 
-    # need to have the metrics added here since we add defaults to the
-    # definition that the user might not have added themselves later
-    _update_metrics(template_env, definition)
+    with get_cli_context().metrics.span("core.project.render"):
+        # need to have the metrics added here since we add defaults to the
+        # definition that the user might not have added themselves later
+        _update_metrics(template_env, definition)
 
-    definition = _add_defaults_to_definition(definition)
-    project_context = {CONTEXT_KEY: definition}
+        definition = _add_defaults_to_definition(definition)
+        project_context = {CONTEXT_KEY: definition}
 
-    _validate_env_section(definition.get("env", {}))
+        _validate_env_section(definition.get("env", {}))
 
-    # add available templating functions
-    project_context[FUNCTION_KEY] = get_templating_functions()
+        # add available templating functions
+        project_context[FUNCTION_KEY] = get_templating_functions()
 
-    referenced_vars = _get_referenced_vars_in_definition(template_env, definition)
+        referenced_vars = _get_referenced_vars_in_definition(template_env, definition)
 
-    dependencies_graph = _build_dependency_graph(
-        template_env, referenced_vars, project_context, environment_overrides
-    )
+        dependencies_graph = _build_dependency_graph(
+            template_env, referenced_vars, project_context, environment_overrides
+        )
 
-    def on_cycle_action(node: Node[TemplateVar]):
-        raise CycleDetectedError(f"Cycle detected in template variable {node.data.key}")
+        def on_cycle_action(node: Node[TemplateVar]):
+            raise CycleDetectedError(
+                f"Cycle detected in template variable {node.data.key}"
+            )
 
-    dependencies_graph.dfs(
-        visit_action=lambda node: _render_graph_node(template_env, node),
-        on_cycle_action=on_cycle_action,
-    )
+        dependencies_graph.dfs(
+            visit_action=lambda node: _render_graph_node(template_env, node),
+            on_cycle_action=on_cycle_action,
+        )
 
-    # now that we determined the values of all templated vars,
-    # use these resolved values as a fresh context to resolve definition
-    final_context: Context = {}
-    for node in dependencies_graph.get_all_nodes():
-        node.data.add_to_context(final_context)
+        # now that we determined the values of all templated vars,
+        # use these resolved values as a fresh context to resolve definition
+        final_context: Context = {}
+        for node in dependencies_graph.get_all_nodes():
+            node.data.add_to_context(final_context)
 
-    traverse(
-        definition,
-        update_action=lambda val: template_env.render(val, final_context),
-    )
+        traverse(
+            definition,
+            update_action=lambda val: template_env.render(val, final_context),
+        )
     with context({"is_duplicated_run": True}):
-        project_definition = build_project_definition(**definition)
+        with get_cli_context().metrics.span("core.project.validate"):
+            project_definition = build_project_definition(**definition)
 
     # Use the values originally provided by the user as the template context
     # This intentionally doesn't reflect any field changes made by
@@ -416,4 +422,5 @@ def raw_project_properties(definition: Definition) -> ProjectProperties:
     """
     Returns the raw project definition data without any templating.
     """
-    return ProjectProperties(build_project_definition(**definition), {})
+    with get_cli_context().metrics.span("core.project.validate"):
+        return ProjectProperties(build_project_definition(**definition), {})

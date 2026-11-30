@@ -20,7 +20,7 @@ from snowflake.cli._plugins.nativeapp.entities.application_package import (
     ApplicationPackageEntityModel,
 )
 from snowflake.cli._plugins.snowpark.common import is_name_a_templated_one
-from snowflake.cli.api.cli_global_context import get_cli_context
+from snowflake.cli.api.cli_global_context import get_cli_context, span
 from snowflake.cli.api.config import get_file_io_encoding
 from snowflake.cli.api.console import cli_console
 from snowflake.cli.api.constants import (
@@ -97,6 +97,7 @@ def _is_field_defined(template_context: Optional[Dict[str, Any]], *path: str) ->
     return True
 
 
+@span("core.project.convert")
 def convert_project_definition_to_v2(
     project_root: Path,
     definition_v1: ProjectDefinition,

@@ -168,6 +168,54 @@ class DefinitionManagerTest(TestCase):
             assert DefinitionManager.find_project_root(Path("/tmp")) is None
 
 
+def test_failed_load_is_reraised_without_calling_load_project_again():
+    manager = DefinitionManager()
+    with mock.patch(
+        "snowflake.cli.api.project.definition_manager.load_project",
+        side_effect=ClickException("boom"),
+    ) as mocked_load:
+        with pytest.raises(ClickException, match="boom"):
+            _ = manager.project_definition
+        assert mocked_load.call_count == 1
+        with pytest.raises(ClickException, match="boom"):
+            _ = manager.template_context
+        assert mocked_load.call_count == 1
+
+
+def test_rendered_and_raw_loads_are_cached_on_separate_keys():
+    manager = DefinitionManager()
+    rendered = mock.Mock(name="rendered")
+    raw = mock.Mock(name="raw")
+
+    def fake_load(paths, context_overrides=None, render_templates=True, encoding=None):
+        return rendered if render_templates else raw
+
+    with mock.patch(
+        "snowflake.cli.api.project.definition_manager.load_project",
+        side_effect=fake_load,
+    ) as mocked_load:
+        assert manager._project_properties is rendered  # noqa: SLF001
+        assert manager._raw_project_data is raw  # noqa: SLF001
+        assert mocked_load.call_count == 2
+        assert manager._project_properties is rendered  # noqa: SLF001
+        assert manager._raw_project_data is raw  # noqa: SLF001
+        assert mocked_load.call_count == 2
+
+
+def test_failed_rendered_load_does_not_skip_raw_load():
+    manager = DefinitionManager()
+    with mock.patch(
+        "snowflake.cli.api.project.definition_manager.load_project",
+        side_effect=ClickException("rendered boom"),
+    ) as mocked_load:
+        with pytest.raises(ClickException, match="rendered boom"):
+            _ = manager.project_definition
+        assert mocked_load.call_count == 1
+        with pytest.raises(ClickException, match="rendered boom"):
+            _ = manager.unrendered_project_definition
+        assert mocked_load.call_count == 2
+
+
 def test_loading_yaml_with_duplicated_keys_raises_an_error():
     with pytest.raises(ClickException) as err:
         with TemporaryDirectory() as tmpdir:
