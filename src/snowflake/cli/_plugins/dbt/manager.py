@@ -39,7 +39,7 @@ from snowflake.cli.api.console import cli_console
 from snowflake.cli.api.constants import DEFAULT_SIZE_LIMIT_MB, ObjectType
 from snowflake.cli.api.exceptions import CliArgumentError, CliError
 from snowflake.cli.api.identifiers import FQN
-from snowflake.cli.api.project.util import to_string_literal
+from snowflake.cli.api.project.util import is_valid_identifier, to_string_literal
 from snowflake.cli.api.secure_path import SecurePath
 from snowflake.cli.api.sql_execution import SqlExecutionMixin
 from snowflake.cli.api.utils.types import try_cast_to_bool
@@ -807,6 +807,7 @@ class DBTManager(SqlExecutionMixin):
         use_shell_env_vars: bool = False,
         writeback: Optional[bool] = None,
         imports: Optional[List[str]] = None,
+        external_access_integrations: Optional[List[str]] = None,
     ) -> SnowflakeCursor:
         if dbt_cli_args:
             processed_args = self._process_dbt_args(dbt_cli_args)
@@ -815,6 +816,9 @@ class DBTManager(SqlExecutionMixin):
         query += self._format_imports_clause(imports)
         if dbt_version:
             query += f" dbt_version={to_string_literal(dbt_version)}"
+        query += self._format_external_access_integrations_clause(
+            external_access_integrations
+        )
         if environment:
             query += f" ENVIRONMENT={to_string_literal(environment)}"
         if writeback is not None:
@@ -862,6 +866,22 @@ class DBTManager(SqlExecutionMixin):
             query += env_vars_clause
         query += f" args={to_string_literal(dbt_command)}"
         return self.execute_query(query, _exec_async=run_async)
+
+    @staticmethod
+    def _format_external_access_integrations_clause(
+        external_access_integrations: Optional[List[str]],
+    ) -> str:
+        if not external_access_integrations:
+            return ""
+        for integration in external_access_integrations:
+            if not is_valid_identifier(integration):
+                raise CliError(
+                    f"Invalid --external-access-integration value {integration!r}. "
+                    "Pass the name of an external access integration, for "
+                    'example dbt_ext_access or "My Integration".'
+                )
+        rendered = ", ".join(external_access_integrations)
+        return f" EXTERNAL_ACCESS_INTEGRATIONS=({rendered})"
 
     @staticmethod
     def _format_imports_clause(imports: Optional[List[str]]) -> str:

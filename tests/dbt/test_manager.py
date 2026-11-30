@@ -2103,6 +2103,48 @@ class TestExecute:
         mock_execute_query.assert_called_once_with(expected_query, _exec_async=False)
 
     @pytest.mark.parametrize(
+        "external_access_integrations,expected_query",
+        [
+            (
+                ["dbt_ext_access"],
+                "EXECUTE DBT PROJECT pipeline "
+                "EXTERNAL_ACCESS_INTEGRATIONS=(dbt_ext_access) args='deps'",
+            ),
+            (
+                ["dbthub_eai", "github_eai"],
+                "EXECUTE DBT PROJECT pipeline "
+                "EXTERNAL_ACCESS_INTEGRATIONS=(dbthub_eai, github_eai) args='deps'",
+            ),
+            (None, "EXECUTE DBT PROJECT pipeline args='deps'"),
+            ([], "EXECUTE DBT PROJECT pipeline args='deps'"),
+        ],
+    )
+    def test_execute_with_external_access_integrations(
+        self, mock_execute_query, external_access_integrations, expected_query
+    ):
+        DBTManager().execute(
+            "deps",
+            FQN.from_string("pipeline"),
+            False,
+            external_access_integrations=external_access_integrations,
+        )
+
+        mock_execute_query.assert_called_once_with(expected_query, _exec_async=False)
+
+    def test_execute_rejects_invalid_external_access_integration(
+        self, mock_execute_query
+    ):
+        with pytest.raises(CliError, match="Invalid --external-access-integration"):
+            DBTManager().execute(
+                "deps",
+                FQN.from_string("pipeline"),
+                False,
+                external_access_integrations=["eai) WRITEBACK=TRUE --"],
+            )
+
+        mock_execute_query.assert_not_called()
+
+    @pytest.mark.parametrize(
         "raw_value,expected_error",
         [
             pytest.param(

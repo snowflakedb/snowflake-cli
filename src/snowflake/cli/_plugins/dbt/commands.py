@@ -360,6 +360,15 @@ def _import_callback(value: Optional[list[str]]) -> Optional[list[str]]:
     return value
 
 
+def _execute_external_access_integration_callback(
+    value: Optional[list[str]],
+) -> Optional[list[str]]:
+    # Same approach as _import_callback: reuse the SQL renderer so a malformed
+    # integration name fails before the connection is established.
+    DBTManager._format_external_access_integrations_clause(value)  # noqa: SLF001
+    return value
+
+
 def _default_env_callback(value: Optional[str]) -> Optional[str]:
     return _reject_control_chars(value, "--default-env")
 
@@ -676,7 +685,8 @@ def deploy_dbt(
         None,
         "--external-access-integration",
         show_default=False,
-        help="External access integration to be used by the dbt object.",
+        help="External access integration for the dbt project. Repeatable. With "
+        "auto-compile enabled, Snowflake uses it to run dbt deps during deploy.",
     ),
     install_local_deps: Optional[bool] = typer.Option(
         False,
@@ -865,6 +875,16 @@ def before_callback(
         "hyphens). Single-quote a value that contains spaces, e.g. "
         "'@\"my stage\"/dir'.",
     ),
+    external_access_integrations: list[str] = typer.Option(
+        [],
+        "--external-access-integration",
+        show_default=False,
+        callback=_execute_external_access_integration_callback,
+        help="External access integration for this run, as an "
+        "EXTERNAL_ACCESS_INTEGRATIONS clause. Repeatable. Use it when the dbt "
+        "command needs network access during execution, for example deps on a "
+        "project deployed with --no-auto-compile.",
+    ),
     **options,
 ):
     """Handles global options passed before the command and takes pipeline name to be accessed through child context later."""
@@ -894,6 +914,9 @@ for cmd in DBT_COMMANDS:
         use_shell_env_vars = ctx.parent.params.get("use_shell_env_vars", False)
         writeback = ctx.parent.params.get("writeback")
         imports = ctx.parent.params.get("imports")
+        external_access_integrations = ctx.parent.params.get(
+            "external_access_integrations"
+        )
         execute_args = (
             dbt_command,
             name,
@@ -911,6 +934,7 @@ for cmd in DBT_COMMANDS:
                 use_shell_env_vars=use_shell_env_vars,
                 writeback=writeback,
                 imports=imports,
+                external_access_integrations=external_access_integrations,
             )
             return MessageResult(
                 f"Command submitted. You can check the result with `snow sql -q \"select execution_status from table(information_schema.query_history_by_user()) where query_id in ('{result.sfqid}');\"`"
@@ -923,6 +947,7 @@ for cmd in DBT_COMMANDS:
                 use_shell_env_vars=use_shell_env_vars,
                 writeback=writeback,
                 imports=imports,
+                external_access_integrations=external_access_integrations,
             )
 
             try:

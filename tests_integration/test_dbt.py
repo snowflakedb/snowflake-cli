@@ -849,6 +849,163 @@ def test_dbt_deploy_with_external_access_integrations(
 
 
 @pytest.mark.integration
+@pytest.mark.qa_only
+def test_execute_deps_with_external_access_integration(
+    runner,
+    snowflake_session,
+    test_database,
+    project_directory,
+):
+    """With --no-auto-compile, deploy skips dbt deps even when the object has an
+    EAI, and the object's EAI doesn't grant egress to a later deps execution.
+    --external-access-integration on execute supplies it for that run.
+    """
+    with project_directory("dbt_project_with_external_deps") as root_dir:
+        ts = int(datetime.datetime.now().timestamp())
+        name = f"dbt_execute_eai_{ts}"
+        # Account-level EAI from integration_account_setup.sql.
+        ext_access_integration = "DBT_HUB_ACCESS_INTEGRATION"
+
+        _setup_dbt_profile(root_dir, snowflake_session)
+        result = runner.invoke_with_connection_json(
+            [
+                "dbt",
+                "deploy",
+                name,
+                "--external-access-integration",
+                ext_access_integration,
+                "--no-auto-compile",
+            ]
+        )
+        assert result.exit_code == 0, result.output
+
+        # Execute options must be placed before the dbt command. --writeback
+        # persists the installed packages to the live version for the next run.
+        result = runner.invoke_passthrough_with_connection(
+            args=[
+                "dbt",
+                "execute",
+                "--external-access-integration",
+                ext_access_integration,
+                "--writeback",
+            ],
+            passthrough_args=[name, "deps"],
+        )
+        assert result.exit_code == 0, result.output
+
+        result = runner.invoke_passthrough_with_connection(
+            args=["dbt", "execute"], passthrough_args=[name, "run"]
+        )
+        assert result.exit_code == 0, result.output
+        assert "PASS=2" in result.output and "ERROR=0" in result.output
+
+        # Do not drop account-setup EAIs.
+
+
+def _allowed_authentication_secret(runner, integration_name: str) -> str:
+    """Return the first secret an account-setup integration allows. Its database
+    is the account's main_database, which differs between test accounts."""
+    result = runner.invoke_with_connection_json(
+        ["sql", "-q", f"DESC INTEGRATION {integration_name}"]
+    )
+    assert result.exit_code == 0, result.output
+    value = next(
+        row["property_value"]
+        for row in result.json
+        if row["property"] == "ALLOWED_AUTHENTICATION_SECRETS"
+    )
+    secrets = [s.strip() for s in value.strip("[]").split(",") if s.strip()]
+    assert secrets, f"{integration_name} allows no secrets: {value}"
+    return secrets[0]
+
+
+@pytest.mark.integration
+@pytest.mark.qa_only
+def test_execute_with_external_access_integration_dbt_version_and_env_secrets(
+    runner,
+    snowflake_session,
+    test_database,
+    project_directory,
+):
+    """An env.yml environment that reads a Snowflake secret needs an EAI that
+    allows the secret. When the object was deployed without one, the user
+    supplies it on execute, often together with --dbt-version and --env.
+    """
+    with project_directory("dbt_project_with_env_vars") as root_dir:
+        ts = int(datetime.datetime.now().timestamp())
+        name = f"dbt_execute_eai_env_secret_{ts}"
+        # Account-level EAI from integration_account_setup.sql; allows test_secret.
+        ext_access_integration = "SNOWFLAKE_DOCS_ACCESS_INTEGRATION"
+        secret = _allowed_authentication_secret(runner, ext_access_integration)
+
+        _setup_dbt_profile(root_dir, snowflake_session)
+        # Only prod reads the secret, so deploy-time compile with dev needs no EAI.
+        (root_dir / ENV_FILENAME).write_text(
+            yaml.dump(
+                {
+                    "env_config": {
+                        "default_environment": "dev",
+                        "environments": [
+                            {
+                                "name": "dev",
+                                "env": {"DBT_FOO": "dev_foo", "DBT_BAR": "dev_bar"},
+                            },
+                            {
+                                "name": "prod",
+                                "env": {"DBT_FOO": "prod_foo", "DBT_BAR": "prod_bar"},
+                                "secrets": [
+                                    {
+                                        "snowflake_secret": secret,
+                                        "env_var_name": "DBT_ENV_SECRET_TEST_TOKEN",
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                },
+                sort_keys=False,
+            )
+        )
+
+        result = runner.invoke_with_connection_json(
+            ["dbt", "deploy", name, "--dbt-version", "1.9.4"]
+        )
+        assert result.exit_code == 0, result.output
+        _assert_dbt_version(name, runner, "1.9.4")
+
+        # Control: the object has no EAI, so the prod secret can't be resolved.
+        result = runner.invoke_passthrough_with_connection(
+            args=["dbt", "execute", "--dbt-version=1.10.15", "--env=prod"],
+            passthrough_args=[name, "run"],
+        )
+        assert result.exit_code != 0, result.output
+        assert "513342" in result.output, result.output
+
+        result = runner.invoke_passthrough_with_connection(
+            args=[
+                "dbt",
+                "execute",
+                "--external-access-integration",
+                ext_access_integration,
+                "--dbt-version=1.10.15",
+                "--env=prod",
+            ],
+            passthrough_args=[name, "run"],
+        )
+        assert result.exit_code == 0, result.output
+        assert "Running with dbt=1.10.15" in result.output
+        assert "PASS=1" in result.output and "ERROR=0" in result.output
+
+        result = runner.invoke_with_connection_json(
+            ["sql", "-q", "select foo, bar from my_first_dbt_model;"]
+        )
+        assert result.exit_code == 0, result.output
+        assert result.json == [{"FOO": "prod_foo", "BAR": "prod_bar"}], result.json
+
+        # Do not drop account-setup EAIs.
+
+
+@pytest.mark.integration
 def test_deploy_project_with_local_deps(
     runner,
     snowflake_session,
