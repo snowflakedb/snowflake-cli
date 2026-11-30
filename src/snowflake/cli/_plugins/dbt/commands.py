@@ -517,6 +517,140 @@ def _github_actions_git_metadata() -> tuple[
                 ),
             ),
             plain_text(
+                "The command uploads every file and folder under ",
+                code("--source"),
+                " except names that start with a dot, such as ",
+                code(".git"),
+                ", ",
+                code(".env"),
+                ", and ",
+                code(".venv"),
+                ". To leave out other files, use ",
+                code("--exclude"),
+                ", ",
+                code("--exclude-gitignore"),
+                ", or both. When files are excluded, the command output shows how "
+                "many. These rules apply:",
+            ),
+            bullet_list(
+                bullet(
+                    code("--exclude"),
+                    " takes a folder or file path relative to the project root (",
+                    code("--source"),
+                    "), not to the current directory. Pass ",
+                    code("--exclude"),
+                    " once for each path.",
+                ),
+                bullet(
+                    "An excluded folder is excluded with everything in it. Values are "
+                    "paths, not glob patterns. For example, ",
+                    code("--exclude docs"),
+                    " excludes only the ",
+                    code("docs"),
+                    " folder at the project root, not every folder named ",
+                    code("docs"),
+                    ".",
+                ),
+                bullet(
+                    "If an ",
+                    code("--exclude"),
+                    " path does not exist, the command prints a warning, skips the "
+                    "path, and continues the deploy. A CI job can exclude a generated "
+                    "folder such as ",
+                    code("dbt_packages"),
+                    " even when a fresh checkout does not have it.",
+                ),
+                bullet(
+                    code("--exclude-gitignore"),
+                    " applies the ",
+                    code(".gitignore"),
+                    " file in the project root with standard gitignore rules, "
+                    "including ",
+                    code("!"),
+                    " negation, ",
+                    code("/"),
+                    " anchoring, ",
+                    code("**"),
+                    ", and a trailing ",
+                    code("/"),
+                    " for folders. As in git, a file cannot be included again once "
+                    "its parent folder is excluded.",
+                ),
+                bullet(
+                    "Only the ",
+                    code(".gitignore"),
+                    " file in the project root is read. Nested ",
+                    code(".gitignore"),
+                    " files, ",
+                    code(".git/info/exclude"),
+                    ", and the global git excludes file are not applied. If the "
+                    "project root has no ",
+                    code(".gitignore"),
+                    " file, the command prints a warning and deploys without "
+                    "gitignore filtering.",
+                ),
+                bullet(
+                    "When you combine the two options, an ",
+                    code("--exclude"),
+                    " path stays excluded even if a ",
+                    code(".gitignore"),
+                    " negation rule would include it again.",
+                ),
+                bullet(
+                    code("dbt_project.yml"),
+                    " and the profiles file that the deploy uses are always uploaded. "
+                    "A ",
+                    code(".gitignore"),
+                    " rule never removes them. If one of them comes from ",
+                    code("--source"),
+                    " and matches a rule, the command prints a warning. Passing one "
+                    "of them to ",
+                    code("--exclude"),
+                    " is an error.",
+                ),
+                bullet(
+                    "A source ",
+                    code("env.yml"),
+                    " file that you exclude with either option is not uploaded or "
+                    "validated. An ",
+                    code("env.yml"),
+                    " file from ",
+                    code("--env-file-dir"),
+                    " is always uploaded, and passing ",
+                    code("env.yml"),
+                    " to ",
+                    code("--exclude"),
+                    " together with ",
+                    code("--env-file-dir"),
+                    " is an error.",
+                ),
+                bullet(
+                    "The command fails before it uploads anything if an ",
+                    code("--exclude"),
+                    " value is empty, points to the project root, or points outside "
+                    "the project, such as ",
+                    code("../shared"),
+                    ". Passing ",
+                    code("--exclude .gitignore"),
+                    " is also an error. Use ",
+                    code("--exclude-gitignore"),
+                    " instead.",
+                ),
+                bullet(
+                    "When auto-compile is enabled, the compile on deploy writes new ",
+                    code("target"),
+                    " and ",
+                    code("logs"),
+                    " folders to the dbt project object. These come from the "
+                    "compile, not from your upload, so they appear even when you "
+                    "exclude your local ",
+                    code("target"),
+                    " and ",
+                    code("logs"),
+                    " folders.",
+                ),
+            ),
+            plain_text(
                 "A profile defines ",
                 code("target"),
                 ", ",
@@ -630,6 +764,35 @@ def _github_actions_git_metadata() -> tuple[
                     "  --default-env prod"
                 ),
             ),
+            Example(
+                description=plain_text(
+                    "Deploy a project named ",
+                    code("jaffle_shop"),
+                    " and leave the ",
+                    code("docs"),
+                    " and ",
+                    code("integration_tests"),
+                    " folders and one model file out of the upload:",
+                ),
+                command=(
+                    "snow dbt deploy jaffle_shop \\\n"
+                    "  --exclude docs \\\n"
+                    "  --exclude integration_tests \\\n"
+                    "  --exclude models/scratch.sql"
+                ),
+            ),
+            Example(
+                description=plain_text(
+                    "Deploy a project named ",
+                    code("jaffle_shop"),
+                    ", leave out the files that the project-root ",
+                    code(".gitignore"),
+                    " file matches, and also leave out the ",
+                    code("docs"),
+                    " folder:",
+                ),
+                command="snow dbt deploy jaffle_shop --exclude-gitignore --exclude docs",
+            ),
         ),
     ),
 )
@@ -658,6 +821,26 @@ def deploy_dbt(
         ),
         show_default=False,
         default=None,
+    ),
+    exclude: list[str] = typer.Option(
+        [],
+        "--exclude",
+        show_default=False,
+        help="Folder or file in the project to leave out of the upload, as a path "
+        "relative to the project root, e.g. docs or models/scratch.sql. "
+        "Repeatable: pass --exclude once per path. An excluded folder is "
+        "excluded with everything in it. A path that does not exist prints a "
+        "warning and is skipped. Excluded files are not uploaded to the dbt "
+        "project object.",
+    ),
+    exclude_gitignore: bool = typer.Option(
+        False,
+        "--exclude-gitignore",
+        show_default=False,
+        help="Leave out files matched by the .gitignore file in the project root. "
+        "Only the project-root .gitignore is read. dbt_project.yml and the "
+        "profiles file used for the deploy are always uploaded. Can be combined "
+        "with --exclude.",
     ),
     force: Optional[bool] = typer.Option(
         False,
@@ -794,6 +977,8 @@ def deploy_dbt(
             env_file_path=env_file_path.resolve() if env_file_path else None,
             force=force,
             attrs=attrs,
+            exclude=exclude,
+            exclude_gitignore=exclude_gitignore,
         )
     )
 

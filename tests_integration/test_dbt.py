@@ -702,6 +702,90 @@ def test_deploy_preserves_yaml_key_order(
         assert env_text.index("DBT_ALPHA") < env_text.index("DBT_BETA")
 
 
+def _list_live_files(runner, name: str, snowflake_session) -> set:
+    """Return the deployed live version's files, relative to its root."""
+    db = snowflake_session.database
+    schema = snowflake_session.schema
+    prefix = "versions/live/"
+    result = runner.invoke_with_connection_json(
+        ["sql", "-q", f"LIST 'snow://dbt/{db}.{schema}.{name}/versions/live/'"]
+    )
+    assert result.exit_code == 0, result.output
+    files = set()
+    for row in result.json:
+        path = row["name"]
+        files.add(path[path.find(prefix) + len(prefix) :] if prefix in path else path)
+    return files
+
+
+@pytest.mark.integration
+def test_deploy_with_exclude(
+    runner,
+    snowflake_session,
+    test_database,
+    project_directory,
+):
+    with project_directory("dbt_project") as root_dir:
+        name = f"dbt_exclude_{int(datetime.datetime.now().timestamp())}"
+        _setup_dbt_profile(root_dir, snowflake_session)
+        # Auto-compile writes its own target/ and logs/ into the live version,
+        # so the gitignored placeholders use names the server never writes.
+        extra_files = {
+            "README.md": "# kept by a .gitignore negation",
+            "docs/index.md": "# docs",
+            "integration_tests/models/t.sql": "select 1 as id",
+            "models/example/scratch.sql": "select 1 as id",
+            "target/local_only_artifact.json": "{}",
+            "logs/local_only.log": "log",
+        }
+        for rel, content in extra_files.items():
+            (root_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root_dir / rel).write_text(content)
+        (root_dir / ".gitignore").write_text(
+            "target/\nlogs/\nprofiles.yml\n*.md\n!README.md\n"
+        )
+
+        result = runner.invoke_with_connection(
+            [
+                "dbt",
+                "deploy",
+                name,
+                "--exclude",
+                "docs",
+                "--exclude",
+                "integration_tests",
+                "--exclude",
+                "models/example/scratch.sql",
+                "--exclude-gitignore",
+            ]
+        )
+        assert result.exit_code == 0, result.output
+        assert "profiles.yml matches a .gitignore rule" in result.output
+
+        deployed = _list_live_files(runner, name, snowflake_session)
+        assert {
+            "dbt_project.yml",
+            PROFILES_FILENAME,
+            "README.md",
+            "models/example/my_first_dbt_model.sql",
+            "models/example/my_second_dbt_model.sql",
+            "models/example/schema.yml",
+        } <= deployed
+        for rel in extra_files.keys() - {"README.md"}:
+            assert rel not in deployed, rel
+
+        # The excluded model is not part of the deployed project.
+        result = runner.invoke_passthrough_with_connection(
+            args=["dbt", "execute"],
+            passthrough_args=[name, "run"],
+        )
+        assert result.exit_code == 0, result.output
+        assert "Found 2 models" in result.output
+        # Newer dbt adds NO-OP=0 to the summary line, so check the counts alone.
+        assert "PASS=2" in result.output and "ERROR=0" in result.output
+        assert "TOTAL=2" in result.output
+
+
 @pytest.mark.integration
 def test_execute_with_target(
     runner,

@@ -18,6 +18,7 @@ import json
 import os
 import re
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -33,6 +34,7 @@ from snowflake.cli._plugins.dbt.constants import (
     SUPPORTED_DBT_VERSIONS_QUERY,
     WRITEBACK_CLAUSE,
 )
+from snowflake.cli._plugins.dbt.exclusions import DeployExclusions
 from snowflake.cli._plugins.object.manager import ObjectManager
 from snowflake.cli._plugins.stage.manager import StageManager
 from snowflake.cli.api.console import cli_console
@@ -317,6 +319,8 @@ class DBTManager(SqlExecutionMixin):
         force: bool,
         attrs: DBTDeployAttributes,
         env_file_path: Optional[SecurePath] = None,
+        exclude: Sequence[str] | None = None,
+        exclude_gitignore: bool = False,
     ) -> SnowflakeCursor:
         dbt_project_path = path / "dbt_project.yml"
         if not dbt_project_path.exists():
@@ -330,6 +334,29 @@ class DBTManager(SqlExecutionMixin):
                 profile = dbt_project["profile"]
             except KeyError:
                 raise CliError("`profile` is not defined in dbt_project.yml")
+
+        # Files the deployed object needs at its root. They are never excluded.
+        # The injected ones are written from another directory, not --source.
+        is_project_root = profiles_path.path.resolve() == path.path.resolve()
+        protected: dict[str, str] = {
+            "dbt_project.yml": "which every dbt project object requires"
+        }
+        injected: set[str] = set()
+        profiles_filename = self._resolve_profiles_filename(profiles_path)
+        if profiles_filename is not None:
+            protected[profiles_filename] = "the profiles file this deploy uses"
+            if not is_project_root:
+                injected.add(profiles_filename)
+        if env_file_path is not None:
+            protected[ENV_FILENAME] = "which --env-file-dir writes to the project root"
+            injected.add(ENV_FILENAME)
+        # Validate exclusions before any query so a bad --exclude fails fast.
+        exclusions = DeployExclusions.build(
+            path,
+            exclude=exclude,
+            exclude_gitignore=exclude_gitignore,
+            protected=protected,
+        )
 
         self._validate_profiles(profiles_path, profile, attrs.default_target)
 
@@ -346,9 +373,13 @@ class DBTManager(SqlExecutionMixin):
             )
         # Parse/validate before any network call so duplicate keys / invalid
         # YAML fail fast, whether env.yml came from --env-file-dir or the
-        # source directory.
+        # source directory. A source env.yml that is excluded is not uploaded,
+        # so it is not validated either.
         env_yml_content = (
-            self._validate_and_parse_env_file(env_file) if env_file.exists() else None
+            self._validate_and_parse_env_file(env_file)
+            if env_file.exists()
+            and (env_file_path is not None or not exclusions.excludes(ENV_FILENAME))
+            else None
         )
 
         with cli_console.phase("Creating temporary stage"):
@@ -364,10 +395,20 @@ class DBTManager(SqlExecutionMixin):
                 self._prepare_profiles_file(
                     profiles_path,
                     SecurePath(tmp_path),
-                    is_project_root=profiles_path.path.resolve() == path.path.resolve(),
+                    is_project_root=is_project_root,
+                    exclusions=exclusions,
                 )
                 if env_yml_content is not None:
                     self._write_env_file(env_yml_content, tmp_path)
+                if exclusions.active:
+                    # Last step before upload, so nothing excluded is re-added.
+                    excluded_count = exclusions.apply(
+                        tmp_path, protected=protected.keys(), injected=injected
+                    )
+                    cli_console.step(
+                        f"Excluded {excluded_count} "
+                        f"{_plural(excluded_count, 'file', 'files')}"
+                    )
                 result_count = len(
                     list(
                         stage_manager.put_recursive(
@@ -689,6 +730,7 @@ class DBTManager(SqlExecutionMixin):
         tmp_path: SecurePath,
         filename: str,
         is_project_root: bool,
+        exclusions: DeployExclusions | None = None,
     ) -> None:
         """Warn when both profiles files are present and reconcile tmp_path.
 
@@ -703,12 +745,17 @@ class DBTManager(SqlExecutionMixin):
             return
         if (profiles_path / PROFILES_FILENAME).exists():
             if is_project_root:
+                if exclusions is not None and exclusions.excludes(PROFILES_FILENAME):
+                    presence = (
+                        f"{PROFILES_FILENAME} is excluded from the deployed object."
+                    )
+                else:
+                    presence = "Both files will be present in the deployed object."
                 cli_console.warning(
                     f"Both {DBT_PROJECTS_PROFILES_FILENAME} and "
                     f"{PROFILES_FILENAME} found in the project root. "
                     f"{DBT_PROJECTS_PROFILES_FILENAME} takes precedence "
-                    f"and will be used for deployment. Both files will be "
-                    f"present in the deployed object."
+                    f"and will be used for deployment. {presence}"
                 )
             else:
                 cli_console.warning(
@@ -735,11 +782,21 @@ class DBTManager(SqlExecutionMixin):
         profiles_path: SecurePath,
         tmp_path: SecurePath,
         is_project_root: bool = False,
+        exclusions: DeployExclusions | None = None,
     ):
+        filename = DBTManager._resolve_profiles_filename(profiles_path)
         # Redact all candidate profiles files that copy_to_tmp_dir placed in
         # tmp_path before any are staged — comments may contain credentials.
-        # Validation runs later, only on the winner.
+        # Validation runs later, only on the winner. A candidate that will be
+        # excluded is never uploaded, so it is not parsed. The winner staged
+        # from the project root is always kept, so it is always redacted.
         for candidate in DBTManager._candidate_profiles_filenames():
+            if (
+                exclusions is not None
+                and exclusions.excludes(candidate)
+                and not (is_project_root and candidate == filename)
+            ):
+                continue
             f = tmp_path / candidate
             if f.exists():
                 with f.open(read_file_limit_mb=DEFAULT_SIZE_LIMIT_MB) as fd:
@@ -748,7 +805,6 @@ class DBTManager(SqlExecutionMixin):
                 with f.open(mode="w") as tfd:
                     yaml.safe_dump(content, tfd, sort_keys=False)
 
-        filename = DBTManager._resolve_profiles_filename(profiles_path)
         if filename is None:
             # _validate_profiles runs first and already errors when no profiles
             # file exists; guard defensively in case this is called directly.
@@ -759,7 +815,7 @@ class DBTManager(SqlExecutionMixin):
         # Warn the user if needed and reconcile tmp_path so the deployed object
         # is consistent with the winner. No-op when profiles.yml wins.
         DBTManager._warn_and_reconcile_profiles(
-            profiles_path, tmp_path, filename, is_project_root
+            profiles_path, tmp_path, filename, is_project_root, exclusions
         )
 
         # Copy the winner from --profiles-dir into tmp_path (redacted).
