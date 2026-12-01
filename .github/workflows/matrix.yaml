@@ -21,7 +21,7 @@ jobs:
       - name: Define OS versions
         id: os
         run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo 'os=["windows-latest", "ubuntu-latest", "macos-latest"]' >> "$GITHUB_OUTPUT"
           else
             echo 'os=["windows-latest", "ubuntu-latest"]' >> "$GITHUB_OUTPUT"
@@ -29,9 +29,9 @@ jobs:
       - name: Define python versions
         id: python
         run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo 'python=["3.11", "3.12", "3.13"]' >> "$GITHUB_OUTPUT"
           else
-            # Oldest supported version. Scheduled runs cover the rest of the range.
+            # Oldest supported version. Scheduled and dispatched runs cover the rest of the range.
             echo 'python=["3.11"]' >> "$GITHUB_OUTPUT"
           fi
