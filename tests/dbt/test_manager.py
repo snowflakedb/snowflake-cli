@@ -581,6 +581,53 @@ class TestDeploy:
 
     @mock.patch("snowflake.cli._plugins.dbt.manager.StageManager.create")
     @mock.patch("snowflake.cli._plugins.dbt.manager.StageManager.put_recursive")
+    @pytest.mark.parametrize(
+        "force,existing,statement",
+        [
+            pytest.param(False, None, "CREATE DBT PROJECT", id="create"),
+            pytest.param(True, None, "CREATE OR REPLACE DBT PROJECT", id="replace"),
+            pytest.param(
+                False,
+                {"default_target": "dev", "external_access_integrations": None},
+                "ALTER DBT PROJECT test_project SET",
+                id="alter",
+            ),
+        ],
+    )
+    def test_deploy_escapes_quote_in_default_target(
+        self,
+        _mock_put_recursive,
+        _mock_create,
+        dbt_project_path,
+        profile,
+        mock_get_dbt_object_attributes,
+        mock_execute_query,
+        mock_get_cli_context,
+        mock_from_resource,
+        mock_validate_role,
+        force,
+        existing,
+        statement,
+    ):
+        outputs = profile["dev"]["outputs"]
+        outputs["O'Brien"] = outputs["prod"]
+        (dbt_project_path / PROFILES_FILENAME).write_text(yaml.dump(profile))
+        mock_get_dbt_object_attributes.return_value = existing
+
+        DBTManager().deploy(
+            fqn=FQN.from_string("test_project"),
+            path=SecurePath(dbt_project_path),
+            profiles_path=SecurePath(dbt_project_path),
+            force=force,
+            attrs=DBTDeployAttributes(default_target="O'Brien"),
+        )
+
+        query = mock_execute_query.call_args_list[0].args[0]
+        assert query.startswith(statement)
+        assert "DEFAULT_TARGET='O''Brien'" in query
+
+    @mock.patch("snowflake.cli._plugins.dbt.manager.StageManager.create")
+    @mock.patch("snowflake.cli._plugins.dbt.manager.StageManager.put_recursive")
     def test_deploy_existing_project_sets_default_target(
         self,
         _mock_put_recursive,

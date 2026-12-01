@@ -447,7 +447,9 @@ class DBTManager(SqlExecutionMixin):
             current_default_target is None
             or current_default_target.lower() != attrs.default_target.lower()
         ):
-            set_properties.append(f"DEFAULT_TARGET='{attrs.default_target}'")
+            set_properties.append(
+                f"DEFAULT_TARGET={to_string_literal(attrs.default_target)}"
+            )
 
         # Always issue SET/UNSET when the user asks; the server treats
         # UNSET-on-null as a no-op.
@@ -550,7 +552,7 @@ class DBTManager(SqlExecutionMixin):
         query = f"CREATE DBT PROJECT {fqn}"
         query += f"\nFROM {stage_name}"
         if attrs.default_target:
-            query += f" DEFAULT_TARGET='{attrs.default_target}'"
+            query += f" DEFAULT_TARGET={to_string_literal(attrs.default_target)}"
         if attrs.default_env:
             query += f" DEFAULT_ENVIRONMENT={to_string_literal(attrs.default_env)}"
         if attrs.dbt_version:
@@ -595,7 +597,7 @@ class DBTManager(SqlExecutionMixin):
         query = f"CREATE OR REPLACE DBT PROJECT {fqn}"
         query += f"\nFROM {stage_name}"
         if attrs.default_target:
-            query += f" DEFAULT_TARGET='{attrs.default_target}'"
+            query += f" DEFAULT_TARGET={to_string_literal(attrs.default_target)}"
         if attrs.default_env:
             query += f" DEFAULT_ENVIRONMENT={to_string_literal(attrs.default_env)}"
         if attrs.dbt_version:

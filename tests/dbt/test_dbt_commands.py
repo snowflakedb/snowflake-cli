@@ -1021,6 +1021,24 @@ class TestDBTDeploy:
         assert "must not contain control characters" in result.output
         mock_deploy.assert_not_called()
 
+    @pytest.mark.parametrize("bad_value", ["dev\nprod", "dev\tprod", "dev\x00"])
+    def test_deploy_default_target_rejects_control_chars(
+        self, runner, dbt_project_path, mock_deploy, bad_value
+    ):
+        result = runner.invoke(
+            [
+                "dbt",
+                "deploy",
+                "TEST_PIPELINE",
+                f"--source={dbt_project_path}",
+                f"--default-target={bad_value}",
+            ]
+        )
+
+        assert result.exit_code != 0, result.output
+        assert "--default-target must not contain control characters" in result.output
+        mock_deploy.assert_not_called()
+
     def test_deploy_with_invalid_dbt_version_returns_exit_code_2(
         self, runner, dbt_project_path
     ):

@@ -369,6 +369,10 @@ def _execute_external_access_integration_callback(
     return value
 
 
+def _default_target_callback(value: Optional[str]) -> Optional[str]:
+    return _reject_control_chars(value, "--default-target")
+
+
 def _default_env_callback(value: Optional[str]) -> Optional[str]:
     return _reject_control_chars(value, "--default-env")
 
@@ -848,6 +852,7 @@ def deploy_dbt(
     ),
     default_target: Optional[str] = DefaultTargetOption(
         help="Default target for the dbt project. Mutually exclusive with --unset-default-target.",
+        callback=_default_target_callback,
     ),
     unset_default_target: Optional[bool] = UnsetDefaultTargetOption(
         help="Unset the default target for the dbt project. Mutually exclusive with --default-target.",
