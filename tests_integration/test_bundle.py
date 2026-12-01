@@ -451,7 +451,7 @@ def test_create_rejects_local_source_that_is_not_a_directory(
         ]
     )
     assert result.exit_code == 1, result.output
-    assert "is not a directory" in result.output
+    assert "is not a directory" in _error_text(result.output)
 
 
 @pytest.mark.integration
