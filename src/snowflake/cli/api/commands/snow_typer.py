@@ -197,7 +197,8 @@ class SnowTyper(typer.Typer):
             if result:
                 if not isinstance(result, CommandResult):
                     raise CommandReturnTypeError(type(result))
-                print_result(result)
+                with get_cli_context().metrics.span("core.output.render"):
+                    print_result(result)
         except BaseException as err:
             get_cli_context().metrics.conclude_deferred_spans(error=err)
             raise
