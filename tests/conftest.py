@@ -124,6 +124,11 @@ def reset_global_context_and_setup_config_and_logging_levels(
     # An ambient structured format would turn TABLE-format assertions into
     # JSON/CSV. Tests that need the variable set it themselves.
     monkeypatch.delenv("SNOWFLAKE_CLI_OUTPUT_FORMAT", raising=False)
+    # Ambient colour settings (some CI and cloud shells export NO_COLOR=1 and
+    # FORCE_COLOR=0) make Rich drop colour codes and live progress output, which
+    # breaks tests that assert on them. Tests that need them set them themselves.
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
 
     with fork_cli_context():
         connection_cache = OpenConnectionCache()
