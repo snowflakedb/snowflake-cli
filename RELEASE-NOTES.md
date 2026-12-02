@@ -36,7 +36,7 @@
 * `snow app validate` checks a schema in a database whose name needs quoting, such as `my-db`, instead of failing with an unhandled `invalid identifier` error. If Snowflake rejects the database or schema lookup, the command reports an error that names the database and schema. `snow app deploy` creates a schema named after the app in such a database instead of failing with `invalid identifier`.
 * Upgraded setuptools from 84.0.0 to 84.2.1.
 * Improved validation of user-supplied values in `snow dbt deploy`.
-
+* `snow spcs service build-image` runs the image build job on `sf-image-build` 0.0.7, which ships `runc` and `buildctl` on Go versions that include the CVE-2026-111943 fix and updated zlib and libcrypto3 packages.
 
 # v3.34.0
 ## Backward incompatibility
