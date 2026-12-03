@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import pytest
+from pydantic import ValidationError
 from snowflake.cli._plugins.apps.snowflake_app_entity_model import (
     ArtifactRepositoryReference,
     CodeStageReference,
@@ -21,6 +22,7 @@ from snowflake.cli._plugins.apps.snowflake_app_entity_model import (
     SnowflakeAppEntityModel,
     SnowflakeAppMetaField,
 )
+from snowflake.cli.api.project.errors import SchemaValidationError
 from snowflake.cli.api.utils.definition_rendering import render_definition_template
 
 
@@ -222,6 +224,87 @@ class TestSnowflakeAppEntityModel:
         assert model.code_stage.name == "MY_STAGE"
         assert model.code_stage.database == "MY_DB"
         assert model.code_stage.schema_ == "MY_SCHEMA"
+
+    @pytest.mark.parametrize("field", ["code_stage", "code_workspace"])
+    def test_code_storage_dict_with_fully_qualified_name(self, field):
+        """``name: DB.SCHEMA.NAME`` in the dict form is split into its
+        components, like the string form, instead of naming one object
+        ``"DB.SCHEMA.NAME"``."""
+        model = SnowflakeAppEntityModel(
+            type="snowflake-app",
+            identifier="my_app",
+            artifacts=["app/*"],
+            **{field: {"name": "MY_DB.MY_SCHEMA.MY_STAGE"}},
+        )
+        ref = getattr(model, field)
+        assert ref.name == "MY_STAGE"
+        assert ref.schema_ == "MY_SCHEMA"
+        assert ref.database == "MY_DB"
+
+    def test_code_stage_dict_with_schema_qualified_name(self):
+        model = SnowflakeAppEntityModel(
+            type="snowflake-app",
+            identifier="my_app",
+            artifacts=["app/*"],
+            code_stage={
+                "name": "MY_SCHEMA.MY_STAGE",
+                "encryption_type": "SNOWFLAKE_FULL",
+            },
+        )
+        assert model.code_stage.name == "MY_STAGE"
+        assert model.code_stage.schema_ == "MY_SCHEMA"
+        assert model.code_stage.database is None
+        assert model.code_stage.encryption_type == "SNOWFLAKE_FULL"
+
+    def test_code_stage_dict_with_quoted_dotted_name_is_kept(self):
+        """A quoted name is one identifier, dots included."""
+        model = SnowflakeAppEntityModel(
+            type="snowflake-app",
+            identifier="my_app",
+            artifacts=["app/*"],
+            code_stage={
+                "name": '"MY.STAGE"',
+                "database": "MY_DB",
+                "schema": "MY_SCHEMA",
+            },
+        )
+        assert model.code_stage.name == '"MY.STAGE"'
+        assert model.code_stage.database == "MY_DB"
+        assert model.code_stage.schema_ == "MY_SCHEMA"
+
+    def test_code_stage_dict_with_qualified_name_and_schema_rejected(self):
+        with pytest.raises(ValidationError, match="already qualified"):
+            SnowflakeAppEntityModel(
+                type="snowflake-app",
+                identifier="my_app",
+                artifacts=["app/*"],
+                code_stage={"name": "MY_DB.MY_SCHEMA.MY_STAGE", "schema": "OTHER"},
+            )
+
+    def test_code_stage_dict_with_qualified_name_and_matching_parts(self):
+        """A database/schema that matches the qualified name is accepted."""
+        model = SnowflakeAppEntityModel(
+            type="snowflake-app",
+            identifier="my_app",
+            artifacts=["app/*"],
+            code_stage={
+                "name": "MY_DB.MY_SCHEMA.MY_STAGE",
+                "database": "MY_DB",
+                "schema": "MY_SCHEMA",
+            },
+        )
+        assert model.code_stage.name == "MY_STAGE"
+        assert model.code_stage.database == "MY_DB"
+        assert model.code_stage.schema_ == "MY_SCHEMA"
+
+    def test_code_stage_dict_with_invalid_name_rejected(self):
+        with pytest.raises(ValidationError):
+            SnowflakeAppEntityModel(
+                type="snowflake-app",
+                identifier="my_app",
+                artifacts=["app/*"],
+                code_stage={"name": "MY_DB.MY STAGE"},
+            )
 
     def test_meta_field_defaults(self):
         """Meta field sub-fields default to None."""
@@ -429,6 +512,56 @@ class TestSnowflakeAppInProjectDefinition:
         project = result.project_definition
         entity = project.entities["my_app"]
         assert entity.spcs_test_project_type == "nextjs"
+
+    @pytest.mark.parametrize("field", ["code_stage", "code_workspace"])
+    @pytest.mark.parametrize(
+        "name, database, schema",
+        [
+            ("MY_DB.MY_SCHEMA.MY_STORAGE", "MY_DB", "MY_SCHEMA"),
+            ("MY_SCHEMA.MY_STORAGE", None, "MY_SCHEMA"),
+        ],
+    )
+    def test_qualified_code_storage_name_in_project_definition(
+        self, field, name, database, schema
+    ):
+        """Rendering validates the definition twice and merges the user's
+        values back in between, so the split must survive the second pass."""
+        definition_input = {
+            "definition_version": "2",
+            "entities": {
+                "my_app": {
+                    "type": "snowflake-app",
+                    "identifier": "MY_APP",
+                    "artifacts": ["app/*"],
+                    field: {"name": name},
+                }
+            },
+        }
+        result = render_definition_template(definition_input, {})
+        ref = getattr(result.project_definition.entities["my_app"], field)
+        assert ref.name == "MY_STORAGE"
+        assert ref.database == database
+        assert ref.schema_ == schema
+
+    def test_qualified_code_stage_name_with_conflicting_schema_in_project_definition(
+        self,
+    ):
+        definition_input = {
+            "definition_version": "2",
+            "entities": {
+                "my_app": {
+                    "type": "snowflake-app",
+                    "identifier": "MY_APP",
+                    "artifacts": ["app/*"],
+                    "code_stage": {
+                        "name": "MY_DB.MY_SCHEMA.MY_STAGE",
+                        "schema": "OTHER",
+                    },
+                }
+            },
+        }
+        with pytest.raises(SchemaValidationError, match="conflicts with schema"):
+            render_definition_template(definition_input, {})
 
 
 class TestSubModels:

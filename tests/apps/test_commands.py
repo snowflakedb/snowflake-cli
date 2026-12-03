@@ -8473,6 +8473,26 @@ class TestResolveCodeStorage:
         )
         assert storage.temporary is False
 
+    def test_dict_stage_with_fully_qualified_name_targets_that_stage(self):
+        """``code_stage: {name: DB.SCHEMA.STAGE}`` resolves to the stage
+        ``STAGE`` in ``DB.SCHEMA``, not one stage named ``"DB.SCHEMA.STAGE"``."""
+        from snowflake.cli._plugins.apps.commands import _storage_fqn
+        from snowflake.cli._plugins.apps.snowflake_app_entity_model import (
+            SnowflakeAppEntityModel,
+        )
+
+        entity = SnowflakeAppEntityModel(
+            type="snowflake-app",
+            identifier="MY_APP",
+            artifacts=["app/*"],
+            code_stage={"name": "STAGE_DB.STAGE_SCHEMA.MY_APP_CODE"},
+        )
+        storage = _entity_code_storage(
+            entity, database="TEST_DB", schema="TEST_SCHEMA", app_name="MY_APP"
+        )
+        fqn = _storage_fqn(storage, database="TEST_DB", schema="TEST_SCHEMA")
+        assert fqn.identifier == "STAGE_DB.STAGE_SCHEMA.MY_APP_CODE"
+
 
 class TestAppYmlCodeStorageProbe:
     """``app.yml`` no longer bakes the code-storage backend into the manifest.
