@@ -1002,11 +1002,11 @@ def test_executing_command_sends_telemetry_result_data(
     result_command_event = (
         telemetry.try_add_log_to_batch.call_args_list[1].args[0].to_dict()
     )
-    assert (
-        result_command_event["message"]["type"] == "result_executing_command"
-        and result_command_event["message"]["command_result_status"] == "success"
-        and result_command_event["message"]["command_execution_time"]
-    )
+    message = result_command_event["message"]
+    assert message["type"] == "result_executing_command"
+    assert message["command_result_status"] == "success"
+    # A fast command can record 0.0. The field must be present; 0 is a duration.
+    assert message["command_execution_time"] is not None
 
 
 @mock.patch("snowflake.connector.connect")
