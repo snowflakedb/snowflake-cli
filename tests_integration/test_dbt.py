@@ -13,6 +13,7 @@
 # limitations under the License.
 import datetime
 import os
+import shutil
 from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
@@ -1135,6 +1136,53 @@ def test_deploy_project_with_local_deps(
         assert all(
             map(lambda x: x["UPPERCASE_NAME"].isupper(), result.json)
         ), result.json
+
+
+@pytest.mark.integration
+def test_redeploy_with_local_deps_when_project_has_no_external_access_integration(
+    runner,
+    snowflake_session,
+    test_database,
+    project_directory,
+):
+    with project_directory("dbt_project_with_local_deps") as root_dir:
+        ts = int(datetime.datetime.now().timestamp())
+        name = f"dbt_project_{ts}"
+        fqn = FQN.from_string(
+            f"{snowflake_session.database}.{snowflake_session.schema}.{name}"
+        )
+        _setup_dbt_profile(root_dir, snowflake_session)
+
+        # Given a dbt project object created without --install-local-deps, so it
+        # has no external access integration. The package is bundled in
+        # dbt_packages/ so that the first deployment compiles without dbt deps.
+        bundled_packages = root_dir / "dbt_packages"
+        shutil.copytree(
+            root_dir / "local_packages" / "uppercase_utils",
+            bundled_packages / "uppercase_utils",
+        )
+        result = runner.invoke_with_connection_json(["dbt", "deploy", str(fqn)])
+        assert result.exit_code == 0, result.output
+        result = runner.invoke_with_connection_json(["dbt", "describe", name])
+        assert result.exit_code == 0, result.output
+        assert result.json[0]["external_access_integrations"] is None
+
+        # When it is redeployed with --install-local-deps and without the bundle
+        shutil.rmtree(bundled_packages)
+        result = runner.invoke_with_connection_json(
+            ["dbt", "deploy", str(fqn), "--install-local-deps"]
+        )
+        assert result.exit_code == 0, result.output
+
+        # Then the object has an empty list, and deployment ran dbt deps
+        result = runner.invoke_with_connection_json(["dbt", "describe", name])
+        assert result.exit_code == 0, result.output
+        assert result.json[0]["external_access_integrations"] == "[]"
+
+        result = runner.invoke_passthrough_with_connection(
+            args=["dbt", "execute"], passthrough_args=[name, "run"]
+        )
+        assert result.exit_code == 0, result.output
 
 
 @pytest.mark.integration

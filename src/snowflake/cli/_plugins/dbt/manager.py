@@ -528,8 +528,10 @@ class DBTManager(SqlExecutionMixin):
             requested_set = set(requested)
             return current_set != requested_set
         elif install_local_deps:
-            current_set = set(current) if current else set()
-            return current_set != set()
+            # An unset integration (None) is not the same as an empty list: only
+            # EXTERNAL_ACCESS_INTEGRATIONS = () makes deployment run dbt deps, so
+            # set it unless the object already has exactly that.
+            return current is None or len(current) > 0
         return False
 
     def _execute_property_updates(

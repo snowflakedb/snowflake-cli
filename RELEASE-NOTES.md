@@ -22,6 +22,7 @@
 
 ## Fixes and improvements
 * Snowflake App Runtime projects accept a qualified `name` (`DB.SCHEMA.NAME` or `SCHEMA.NAME`) in the mapping form of `code_stage` and `code_workspace`, as the string form already did. Versions 3.32.1 and earlier created a stage or workspace literally named `DB.SCHEMA.NAME` from such a value, and builds could not read from that stage. Versions 3.33.0 to 3.35.0 rejected the value. A stage created under the dotted name is not removed, so drop it manually. A `database` or `schema` that conflicts with the qualified `name` is an error.
+* `snow dbt deploy --install-local-deps` sets `EXTERNAL_ACCESS_INTEGRATIONS = ()` when it updates an existing dbt project object that has no external access integration. The flag used to be skipped on that redeploy, so `dbt deps` did not run and deployment failed for a project with `local:` packages.
 
 
 # v3.35.0
