@@ -28,6 +28,7 @@ from snowflake.cli.api.cli_global_context import (
 from snowflake.cli.api.constants import ObjectType
 from snowflake.cli.api.exceptions import (
     CliArgumentError,
+    CliSqlError,
     ShowSpecificObjectMultipleRowsError,
     SnowflakeSQLExecutionError,
 )
@@ -1304,7 +1305,52 @@ def test_mixed_template_syntax_error(mock_execute_query, runner):
 )
 def test_execution_fails_if_unknown_variable(runner, query):
     result = runner.invoke(["sql", "-q", query, "-D", "bbb=1"])
+    assert result.exit_code == 1
     assert "SQL template rendering error: 'foo' is undefined" in result.output
+
+
+@pytest.mark.parametrize(
+    "query, extra_args",
+    [
+        ("select <% foo", []),
+        ("select &{ foo", []),
+        ("select <% 1 + %>", []),
+        ("select <% foo | nonexistent_filter %>", []),
+        ("select {{ foo", ["--enable-templating", "jinja"]),
+        ("{% if x %}select 1;", ["--enable-templating", "jinja"]),
+        ("select <% foo", ["--enable-templating", "all"]),
+        ("select &{ foo", ["--enable-templating", "all"]),
+    ],
+)
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_execution_fails_with_rendering_error_on_malformed_template(
+    mock_execute, runner, query, extra_args
+):
+    result = runner.invoke(["sql", "-q", query, *extra_args])
+    assert result.exit_code == 1
+    assert "SQL template rendering error:" in result.output
+    assert "An unexpected exception occurred" not in result.output
+    mock_execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "content, extra_args",
+    [
+        ("select <% foo", []),
+        ("select {{ foo", ["--enable-templating", "jinja"]),
+    ],
+)
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_file_execution_fails_with_rendering_error_on_malformed_template(
+    mock_execute, runner, tmp_path, content, extra_args
+):
+    sql_file = tmp_path / "bad.sql"
+    sql_file.write_text(content, encoding="utf-8")
+    result = runner.invoke(["sql", "-f", str(sql_file), *extra_args])
+    assert result.exit_code == 1
+    assert "SQL template rendering error:" in result.output
+    assert "An unexpected exception occurred" not in result.output
+    mock_execute.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1642,12 +1688,25 @@ def test_standard_variable_containing_jinja_block(mock_execute_query):
 
 
 @mock.patch("snowflake.cli._plugins.sql.manager.SqlManager._execute_string")
-def test_jinja_undefined_var_in_block_gives_error(mock_execute_query):
+def test_jinja_undefined_var_in_block_gives_error(mock_execute_query, runner):
+    result = runner.invoke(
+        [
+            "sql",
+            "-q",
+            "{% if undefined_var %}select 1;{% endif %}",
+            "--enable-templating",
+            "jinja",
+        ]
+    )
+    assert result.exit_code == 1
+    assert "SQL template rendering error: 'undefined_var' is undefined" in result.output
+    assert "An unexpected exception occurred" not in result.output
+    mock_execute_query.assert_not_called()
+
     manager = SqlManager()
-    query = "{% if undefined_var %}select 1;{% endif %}"
-    with pytest.raises(Exception, match="undefined"):
-        _, results = manager.execute(
-            query=query,
+    with pytest.raises(CliSqlError, match="SQL rendering error"):
+        manager.execute(
+            query="{% if undefined_var %}select 1;{% endif %}",
             files=None,
             std_in=False,
             data={},
@@ -1657,7 +1716,7 @@ def test_jinja_undefined_var_in_block_gives_error(mock_execute_query):
                 enable_jinja_syntax=True,
             ),
         )
-        list(results)
+    mock_execute_query.assert_not_called()
 
 
 @pytest.mark.parametrize(

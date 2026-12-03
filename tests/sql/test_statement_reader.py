@@ -965,3 +965,114 @@ def test_from_file_utf8_content(tmp_path_factory, monkeypatch):
         f"Content mismatch. Expected:\n{expected_content!r}\n"
         f"But got:\n{actual_content!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "select <% foo",
+        "select &{ foo",
+        "select <% 1 + %>",
+        "select <% foo | nonexistent_filter %>",
+    ],
+)
+@pytest.mark.usefixtures("runner")
+def test_parse_statement_reports_malformed_template_as_rendering_error(query):
+    stmt_operators = (
+        transpile_snowsql_templates,
+        partial(
+            snowflake_sql_jinja_render,
+            data={},
+            template_syntax_config=SQLTemplateSyntaxConfig(),
+        ),
+    )
+    parsed = parse_statement(query, stmt_operators)
+    assert not parsed
+    assert parsed.statement_type == StatementType.UNKNOWN
+    assert parsed.error is not None
+    assert parsed.error.startswith("SQL template rendering error: ")
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "select {{ foo",
+        "{% if x %}select 1;",
+        "{% if undefined_var %}select 1;{% endif %}",
+    ],
+)
+@pytest.mark.usefixtures("runner")
+def test_query_reader_pre_render_reports_template_error(query):
+    pre_render = partial(
+        snowflake_sql_jinja_render,
+        data={},
+        template_syntax_config=SQLTemplateSyntaxConfig(
+            enable_legacy_syntax=False,
+            enable_standard_syntax=False,
+            enable_jinja_syntax=True,
+        ),
+    )
+    errors, cnt, compiled = compile_statements(
+        query_reader(query, operators=[], pre_render=pre_render)
+    )
+    assert len(errors) == 1
+    assert errors[0].startswith("SQL template rendering error: ")
+    assert cnt == 0
+    assert compiled == []
+
+
+@pytest.mark.usefixtures("runner")
+def test_files_reader_pre_render_reports_template_error_and_continues(tmp_path):
+    bad = tmp_path / "bad.sql"
+    good = tmp_path / "good.sql"
+    bad.write_text("select {{ foo", encoding="utf-8")
+    good.write_text("select 1;", encoding="utf-8")
+
+    pre_render = partial(
+        snowflake_sql_jinja_render,
+        data={},
+        template_syntax_config=SQLTemplateSyntaxConfig(
+            enable_legacy_syntax=False,
+            enable_standard_syntax=False,
+            enable_jinja_syntax=True,
+        ),
+    )
+    errors, cnt, compiled = compile_statements(
+        files_reader(
+            (SecurePath(bad), SecurePath(good)),
+            operators=[],
+            pre_render=pre_render,
+        )
+    )
+    assert len(errors) == 1
+    assert errors[0].startswith("SQL template rendering error: ")
+    assert cnt == 1
+    assert compiled == [CompiledStatement(statement="select 1;")]
+
+
+@pytest.mark.usefixtures("runner")
+def test_source_file_pre_render_reports_template_error(tmp_path):
+    bad = tmp_path / "bad.sql"
+    bad.write_text("select {{ foo", encoding="utf-8")
+
+    pre_render = partial(
+        snowflake_sql_jinja_render,
+        data={},
+        template_syntax_config=SQLTemplateSyntaxConfig(
+            enable_legacy_syntax=False,
+            enable_standard_syntax=False,
+            enable_jinja_syntax=True,
+        ),
+    )
+    errors, cnt, compiled = compile_statements(
+        query_reader(
+            f"!source {bad.as_posix()};\n!source {bad.as_posix()};",
+            operators=[],
+            pre_render=pre_render,
+        )
+    )
+    assert len(errors) == 2
+    assert all(e.startswith("SQL template rendering error: ") for e in errors)
+    assert all("Recursion detected" not in e for e in errors)
+    assert cnt == 0
+    assert compiled == []

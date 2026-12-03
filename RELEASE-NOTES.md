@@ -47,6 +47,7 @@
 * Upgraded setuptools from 84.0.0 to 84.2.1.
 * Improved validation of user-supplied values in `snow dbt deploy`.
 * `snow spcs service build-image` runs the image build job on `sf-image-build` 0.0.7, which ships `runc` and `buildctl` on Go versions that include the CVE-2026-111943 fix and updated zlib and libcrypto3 packages.
+* `snow sql` reports malformed template syntax (such as unclosed `<%`, `&{`, or `{{` tags) as a SQL template rendering error instead of an unexpected exception.
 
 # v3.34.0
 ## Backward incompatibility
