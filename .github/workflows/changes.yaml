@@ -33,8 +33,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - id: filter
-        # Anything other than pull_request (push, schedule, repository_dispatch,
-        # workflow_dispatch) gets code=true so the full pipeline runs as before.
+        # Anything other than pull_request (push, schedule, workflow_dispatch)
+        # gets code=true so the full pipeline runs as before.
         # For pull_request events we diff against the PR base and check whether
         # any changed file is outside the ignored set.
         env:

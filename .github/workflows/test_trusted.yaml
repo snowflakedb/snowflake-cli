@@ -26,7 +26,7 @@ on:
       changed-files:
         # Newline-separated paths from changes.yaml. The default sentinel
         # leaves the quarantine off for callers that do not pass a diff
-        # (cleanup, fork ok-to-test). An empty string is a real diff.
+        # (cleanup). An empty string is a real diff.
         required: false
         type: string
         default: "__UNSET__"
