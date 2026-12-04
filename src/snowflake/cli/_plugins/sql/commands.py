@@ -56,6 +56,7 @@ from snowflake.cli.api.console import cli_console
 from snowflake.cli.api.exceptions import CliArgumentError
 from snowflake.cli.api.output.formats import OutputFormat
 from snowflake.cli.api.output.types import (
+    CollectionResult,
     CommandResult,
     EmptyResult,
     MultipleResults,
@@ -460,6 +461,11 @@ def execute_sql(
         ),
         is_flag=True,
     ),
+    dry_run: Optional[bool] = typer.Option(
+        False,
+        "--dry-run",
+        help="Render the SQL queries without executing them.",
+    ),
     no_prompt_exit_repl: Optional[bool] = typer.Option(
         None,
         "--no-prompt-exit-repl",
@@ -525,6 +531,7 @@ def execute_sql(
     single_transaction = bool(single_transaction)
     std_in = bool(std_in)
     local_only = bool(local_only)
+    dry_run = bool(dry_run)
 
     if no_prompt_exit_repl is None:
         no_prompt_exit_repl = get_config_bool_value(
@@ -549,6 +556,8 @@ def execute_sql(
         _warn_unknown_prompt_tokens(prompt_format)
         if single_transaction:
             raise CliArgumentError("single transaction cannot be used with REPL")
+        if dry_run:
+            raise CliArgumentError("dry run cannot be used with REPL")
 
     # Leave the spool open. In -q mode MultipleResults is printed after this
     # function returns, and a later !spool / !set output_file replaces it.
@@ -573,6 +582,26 @@ def execute_sql(
         return EmptyResult()
 
     manager = SqlManager()
+
+    if dry_run:
+        _, compiled_statements = manager.compile(
+            query,
+            files,
+            std_in,
+            data=data,
+            retain_comments=retain_comments,
+            single_transaction=single_transaction,
+            template_syntax_config=template_syntax_config,
+            local_only=local_only,
+            dry_run=True,
+        )
+        return CollectionResult(
+            [
+                {"query": stmt.statement}
+                for stmt in compiled_statements
+                if stmt.statement
+            ]
+        )
 
     with sql_client_query_span(defer_if_recorded=True) as gate:
         expected_results_cnt, cursors = manager.execute(

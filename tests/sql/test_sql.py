@@ -2025,3 +2025,46 @@ def test_async_query_uses_execute_async():
     mock_conn.cursor.assert_called_once_with(cursor_class=VerboseCursor)
     mock_cursor.execute_async.assert_called_once_with("INSERT INTO t VALUES ('v')")
     mock_cursor.execute.assert_not_called()
+
+
+@mock.patch("snowflake.cli.api.sql_execution.BaseSqlExecutor._execute_string")
+def test_sql_dry_run_query_and_file_and_stdin(
+    mock_execute_string, runner, temporary_directory
+):
+    res_q = runner.invoke(
+        ["sql", "--dry-run", "-D", "v=42", "-q", "select <% v %>;", "--format", "json"]
+    )
+    assert res_q.exit_code == 0, res_q.output
+    assert "select 42;" in res_q.output
+
+    sql_file = Path(temporary_directory) / "q.sql"
+    sql_file.write_text("select '&v';")
+    res_f = runner.invoke(
+        [
+            "sql",
+            "--dry-run",
+            "-D",
+            "v=file_val",
+            "-f",
+            str(sql_file),
+            "--format",
+            "json",
+        ]
+    )
+    assert res_f.exit_code == 0, res_f.output
+    assert "select 'file_val';" in res_f.output
+
+    res_i = runner.invoke(
+        ["sql", "--dry-run", "-D", "v=stdin_val", "-i", "--format", "json"],
+        input="select '<% v %>';",
+    )
+    assert res_i.exit_code == 0, res_i.output
+    assert "select 'stdin_val';" in res_i.output
+
+    mock_execute_string.assert_not_called()
+
+
+def test_sql_dry_run_with_repl_errors(runner):
+    result = runner.invoke(["sql", "--dry-run"])
+    assert result.exit_code != 0
+    assert "dry run cannot be used with REPL" in result.output
