@@ -3523,11 +3523,10 @@
   |                                  uses the account, the session user, and the |
   |                                  role when one is passed. In a terminal, a   |
   |                                  different free name asks before a rename.   |
-  | --host                     TEXT  Custom account host. A bare account uses a  |
-  |                                  host every saved local OAuth connection for |
-  |                                  that account shares, then the host on the   |
-  |                                  connection named for the account, then the  |
-  |                                  public account host.                        |
+  | --host                     TEXT  Custom account host. Omitted uses the host  |
+  |                                  of an account URL, or else the public       |
+  |                                  account host. A different host writes a     |
+  |                                  different connection.                       |
   | --role                     TEXT  Connection role. A different role writes a  |
   |                                  different connection. Omitted uses the      |
   |                                  connection with no role.                    |
@@ -3554,9 +3553,8 @@
   | OAuth connection this command writes.                                        |
   |                                                                              |
   | Pass an account. An account URL or the --host flag sets a custom account     |
-  | host. A bare account uses a host every saved local OAuth connection for that |
-  | account shares, then the host on the connection named for the account, then  |
-  | the public account host.                                                     |
+  | host. Without either, login uses the public account host and stores no host. |
+  | A connection with a different host, or none, is a different connection.      |
   |                                                                              |
   | A new connection is named from the account, the session user, and the role   |
   | when one is passed, for example myorg-myaccount-JDOE-SYSADMIN.               |

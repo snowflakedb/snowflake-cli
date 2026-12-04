@@ -17,12 +17,17 @@ from __future__ import annotations
 import json
 import webbrowser
 from textwrap import dedent
+from types import SimpleNamespace
 
 import pytest
+import snowflake.connector
 import tomlkit
+from snowflake.cli._plugins.auth import connector_adapter
 from snowflake.cli.api.feature_flags import FeatureFlag
+from snowflake.connector.auth._oauth_base import AuthByOAuthBase
 from snowflake.connector.errors import DatabaseError
 from snowflake.connector.errors import Error as SnowflakeError
+from snowflake.connector.token_cache import TokenCache, TokenKey, TokenType
 
 from tests_common.feature_flag_utils import with_feature_flags
 
@@ -47,8 +52,9 @@ def _panel_text(output: str) -> str:
 
 
 class _Cursor:
-    def __init__(self, user: str):
+    def __init__(self, user: str, error: BaseException | None = None):
         self._user = user
+        self._error = error
 
     def __enter__(self):
         return self
@@ -57,6 +63,8 @@ class _Cursor:
         return False
 
     def execute(self, _query, *_args, **_kwargs):
+        if self._error is not None:
+            raise self._error
         return self
 
     def fetchone(self):
@@ -64,8 +72,10 @@ class _Cursor:
 
 
 class _Connection:
-    def __init__(self, user: str):
+    def __init__(self, user: str, query_error: BaseException | None = None):
         self._user = user
+        self._query_error = query_error
+        self.closed = False
 
     def __enter__(self):
         return self
@@ -74,26 +84,134 @@ class _Connection:
         return False
 
     def cursor(self):
-        return _Cursor(self._user)
+        return _Cursor(self._user, self._query_error)
 
     def close(self):
-        return None
+        self.closed = True
 
 
 def _connector_version(monkeypatch, version: str) -> None:
+    """Pretend the installed connector is ``version``, for both version checks."""
     monkeypatch.setattr("snowflake.connector.__version__", version)
+    monkeypatch.setattr(
+        "snowflake.cli._plugins.auth.connector_adapter.IS_V5_DRIVER",
+        int(version.split(".")[0]) >= 5,
+    )
 
 
-def _patch_sign_in(monkeypatch, users: list[str]):
-    """Supply the session user each connect() would read. No browser, no keychain."""
-    calls: list[dict] = []
+_IDP_HOST = "myorg-myacct.snowflakecomputing.com"
+_SAME_AS_USER = object()
+
+
+class _TokenCacheRecorder:
+    """Stands in for the connector's token cache. Nothing reaches a keychain."""
+
+    def __init__(self):
+        self.stored: list[tuple[TokenKey, str]] = []
+        self.removed: list[TokenKey] = []
+        self.error: Exception | None = None
+        # The connector's real caches swallow their own write errors, and a
+        # machine with no keyring gets a cache that keeps nothing.
+        self.keeps_nothing = False
+
+    def store(self, key, token):
+        if self.error is not None:
+            raise self.error
+        self.stored.append((key, token))
+
+    def remove(self, key):
+        self.removed.append(key)
+
+    def retrieve(self, key):
+        if self.keeps_nothing:
+            return None
+        for stored_key, token in reversed(self.stored):
+            if stored_key.string_key() == key.string_key():
+                return token
+        return None
+
+    def string_keys(self) -> list[str]:
+        return [key.string_key() for key, _token in self.stored]
+
+
+class _SignInCalls(list):
+    """The kwargs of every ``connect()``, the connections it returned, and the token cache."""
+
+    cache: _TokenCacheRecorder
+    connections: list[_Connection]
+
+
+def _patch_token_cache(monkeypatch) -> _TokenCacheRecorder:
+    cache = _TokenCacheRecorder()
+    monkeypatch.setattr(
+        TokenCache, "make", staticmethod(lambda *_args, **_kwargs: cache)
+    )
+    return cache
+
+
+@pytest.fixture(autouse=True)
+def token_cache(monkeypatch) -> _TokenCacheRecorder:
+    """Every test logs in against a recording cache, never the real keychain."""
+    return _patch_token_cache(monkeypatch)
+
+
+def _patch_sign_in(
+    monkeypatch,
+    users: list[str],
+    *,
+    username=_SAME_AS_USER,
+    access_token: str = "access-token-1",
+    refresh_token: str | None = "refresh-token-1",
+    capture_tokens: bool = True,
+    query_error: BaseException | None = None,
+):
+    """Supply what each ``connect()`` returns. No browser, no keychain.
+
+    On connector 4, login connects once per login. ``users`` has one
+    ``CURRENT_USER()`` per login. The token response carries ``username``
+    (the same user unless given; ``None`` leaves the field out) and the tokens,
+    through the connector hook login captures them from. ``capture_tokens=False``
+    skips that hook, as if the connector never asked the IdP. ``query_error`` is
+    raised by the ``CURRENT_USER()`` query. The IdP host the connector reports is
+    the ``host`` login passes to ``connect()``, or the account host without one.
+
+    With the connector mocked to 5.x, login connects twice per login, so
+    ``users`` has two entries per login and no token response is read.
+    """
+    calls = _SignInCalls()
+    calls.cache = TokenCache.make()
+    calls.connections = []
     remaining = list(users)
+    current: dict[str, str] = {}
+
+    def post_token_request(self, connection, fields):
+        body: dict = {"access_token": access_token}
+        if refresh_token is not None:
+            body["refresh_token"] = refresh_token
+        reported = current["user"] if username is _SAME_AS_USER else username
+        if reported is not None:
+            body["username"] = reported
+        return SimpleNamespace(status=200, data=json.dumps(body).encode())
+
+    monkeypatch.setattr(AuthByOAuthBase, "_post_token_request", post_token_request)
 
     def connect(**kwargs):
         calls.append(kwargs)
         if not remaining:
             raise AssertionError("login connected again after the session was stored")
-        return _Connection(remaining.pop(0))
+        current["user"] = remaining.pop(0)
+        if capture_tokens and not connector_adapter.IS_V5_DRIVER:
+            # The connector asks the IdP for tokens while it connects. Its
+            # IdP host is the host of this connection.
+            idp_host = (
+                kwargs.get("host") or f"{kwargs['account']}.snowflakecomputing.com"
+            )
+            AuthByOAuthBase._post_token_request(  # noqa: SLF001
+                SimpleNamespace(_idp_host=idp_host), None, {}
+            )
+        connection = _Connection(current["user"], query_error)
+        calls.connections.append(connection)
+        return connection
 
     monkeypatch.setattr(
         "snowflake.cli._plugins.auth.connector_oauth.snowflake.connector.connect",
@@ -117,8 +235,8 @@ _OTHER_CONNECTION = dedent(
 def test_login_writes_a_local_oauth_connection_and_sets_the_default(
     runner, snowflake_home, config_file, monkeypatch
 ):
-    _connector_version(monkeypatch, "4.7.5")
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    _connector_version(monkeypatch, "4.8.1")
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_OTHER_CONNECTION) as path:
         with _enable_auth():
             result = runner.invoke_with_config_file(
@@ -136,15 +254,6 @@ def test_login_writes_a_local_oauth_connection_and_sets_the_default(
             "authenticator": "OAUTH_AUTHORIZATION_CODE",
             "application": "SNOWCLI.AUTH.LOGIN",
             "client_store_temporary_credential": False,
-            "oauth_scope": "refresh_token",
-            "oauth_enable_refresh_tokens": True,
-        },
-        {
-            "account": "myorg-myacct",
-            "user": "JDOE",
-            "authenticator": "OAUTH_AUTHORIZATION_CODE",
-            "application": "SNOWCLI.AUTH.LOGIN",
-            "client_store_temporary_credential": True,
             "oauth_scope": "refresh_token",
             "oauth_enable_refresh_tokens": True,
         },
@@ -189,9 +298,10 @@ def test_login_help_says_the_default_connection_changes(runner):
     assert result.exit_code == 0, result.output
     flat = _panel_text(result.output)
     assert "changes the default connection" in flat
-    assert "every saved local OAuth connection" in flat
-    assert "connection named for the account" in flat
-    assert "public account host" in flat
+    assert "every saved local OAuth connection" not in flat
+    assert "connection named for the account" not in flat
+    assert "uses the public account host and stores no host" in flat
+    assert "A connection with a different host, or none, is a different" in flat
     assert "signs in each time" in flat
     assert "--host" in result.output
     assert "--connection-name" in result.output
@@ -204,7 +314,7 @@ def test_login_help_says_the_default_connection_changes(runner):
 def test_login_prompts_for_the_account_and_nothing_else(
     runner, snowflake_home, config_file, monkeypatch
 ):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_OTHER_CONNECTION) as path:
         with _enable_auth():
             result = runner.invoke_with_config_file(
@@ -220,7 +330,7 @@ def test_login_prompts_for_the_account_and_nothing_else(
 
 
 def test_login_without_an_account_writes_nothing(runner, config_file, monkeypatch):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_OTHER_CONNECTION) as path:
         with _enable_auth():
             result = runner.invoke_with_config_file(str(path), ["auth", "login", "   "])
@@ -277,7 +387,7 @@ def test_login_stores_a_host_only_when_given_one(
     account,
     host,
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     args = ["auth", "login", argument]
     if host_flag:
         args.extend(["--host", host_flag])
@@ -287,14 +397,11 @@ def test_login_stores_a_host_only_when_given_one(
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
+    assert len(calls) == 1
     assert calls[0]["account"] == account
     assert calls[0]["host"] == host
     assert "user" not in calls[0]
     assert calls[0]["client_store_temporary_credential"] is False
-    assert calls[1]["account"] == account
-    assert calls[1]["host"] == host
-    assert calls[1]["user"] == "JDOE"
-    assert calls[1]["client_store_temporary_credential"] is True
     name = f"{account}-JDOE"
     connection = written["connections"][name]
     assert connection["account"] == account
@@ -308,7 +415,7 @@ def test_login_stores_a_host_only_when_given_one(
 def test_login_writes_to_the_connections_file_when_it_already_exists(
     runner, snowflake_home, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     connections_file = snowflake_home / "connections.toml"
     connections_file.write_text(
         dedent(
@@ -351,7 +458,7 @@ def test_login_writes_to_the_connections_file_when_it_already_exists(
 def test_login_finishes_through_the_connector_without_opening_a_browser(
     runner, config_file, monkeypatch
 ):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    _patch_sign_in(monkeypatch, ["JDOE"])
 
     def explode(*_args, **_kwargs):
         raise AssertionError("login opened a browser")
@@ -402,7 +509,9 @@ def test_a_rejected_warehouse_on_a_new_login_writes_nothing(
     assert calls[0]["client_store_temporary_credential"] is False
 
 
-def test_a_rejected_sign_in_writes_nothing(runner, config_file, monkeypatch):
+def test_a_rejected_sign_in_writes_nothing(
+    runner, config_file, monkeypatch, token_cache
+):
     def connect(**_kwargs):
         raise SnowflakeError("The account refused the sign-in.")
 
@@ -422,11 +531,13 @@ def test_a_rejected_sign_in_writes_nothing(runner, config_file, monkeypatch):
     assert "refused the sign-in" in result.output
     assert "Check the account and try again." in _panel_text(result.output)
     assert after == before
+    assert token_cache.stored == []
 
 
-def test_a_second_sign_in_as_someone_else_writes_nothing(
+def test_a_second_sign_in_as_someone_else_writes_nothing_on_connector_5(
     runner, config_file, monkeypatch
 ):
+    _connector_version(monkeypatch, "5.1.0")
     _patch_sign_in(monkeypatch, ["JDOE", "SSMITH"])
     with config_file(_OTHER_CONNECTION) as path:
         before = path.read_text()
@@ -465,7 +576,7 @@ _SAVED_LOCAL_OAUTH = dedent(
 def test_a_second_login_updates_the_existing_local_oauth_connection(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_SAVED_LOCAL_OAUTH) as path:
         with _enable_auth():
             result = runner.invoke_with_config_file(
@@ -487,16 +598,15 @@ def test_a_second_login_updates_the_existing_local_oauth_connection(
     assert written["default_connection_name"] == "work"
     assert connection["oauth_scope"] == "refresh_token session:role:SYSADMIN"
     assert calls[0]["account"] == "myorg-myacct"
+    assert len(calls) == 1
     assert "user" not in calls[0]
     assert calls[0]["role"] == "SYSADMIN"
-    assert calls[1]["user"] == "JDOE"
-    assert calls[1]["role"] == "SYSADMIN"
 
 
 def test_a_saved_connection_still_signs_in_so_another_user_can_be_chosen(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["SSMITH", "SSMITH"])
+    calls = _patch_sign_in(monkeypatch, ["SSMITH"])
     host = "myorg-myacct.privatelink.snowflakecomputing.com"
     config = _SAVED_LOCAL_OAUTH.replace(
         'user = "JDOE"\n',
@@ -511,15 +621,11 @@ def test_a_saved_connection_still_signs_in_so_another_user_can_be_chosen(
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert "user" not in calls[0]
     assert "role" not in calls[0]
-    assert calls[0]["host"] == host
+    assert "host" not in calls[0]
     assert calls[0]["client_store_temporary_credential"] is False
-    assert calls[1]["user"] == "SSMITH"
-    assert "role" not in calls[1]
-    assert "host" not in calls[1]
-    assert calls[1]["client_store_temporary_credential"] is True
     assert set(written["connections"]) == {"work", "keypair", "myorg-myacct-SSMITH"}
     assert written["connections"]["work"]["user"] == "JDOE"
     assert written["connections"]["work"]["role"] == "SYSADMIN"
@@ -533,17 +639,66 @@ def test_a_saved_connection_still_signs_in_so_another_user_can_be_chosen(
     assert written["default_connection_name"] == "myorg-myacct-SSMITH"
 
 
-def test_a_bare_login_uses_the_host_stored_for_that_user(
-    runner, config_file, monkeypatch
+_PRIVATELINK = "myorg-myacct.privatelink.snowflakecomputing.com"
+_OTHER_PRIVATELINK = "other.privatelink.snowflakecomputing.com"
+
+
+def _saved_oauth(*connections: tuple[str, str, str | None, str | None]) -> str:
+    """Local OAuth connections for ``myorg-myacct``: ``(name, user, host, role)``."""
+    blocks = []
+    for name, user, host, role in connections:
+        lines = [
+            f"[connections.{name}]",
+            'account = "myorg-myacct"',
+            f'user = "{user}"',
+        ]
+        if host:
+            lines.append(f'host = "{host}"')
+        if role:
+            lines.append(f'role = "{role}"')
+        lines += [
+            'authenticator = "OAUTH_AUTHORIZATION_CODE"',
+            "client_store_temporary_credential = true",
+        ]
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) + "\n"
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [
+        pytest.param(
+            [("work", "JDOE", _PRIVATELINK, "SYSADMIN")], id="one-saved-connection"
+        ),
+        pytest.param(
+            [
+                ("jdoe", "JDOE", _PRIVATELINK, "SYSADMIN"),
+                ("ssmith", "SSMITH", _PRIVATELINK, "PUBLIC"),
+            ],
+            id="every-saved-connection-shares-a-host",
+        ),
+        pytest.param(
+            [
+                ("myorg-myacct", "JDOE", _PRIVATELINK, "SYSADMIN"),
+                ("ssmith", "SSMITH", _OTHER_PRIVATELINK, "PUBLIC"),
+            ],
+            id="account-named-connection-with-another-host-around",
+        ),
+        pytest.param(
+            [
+                ("jdoe", "JDOE", _PRIVATELINK, "SYSADMIN"),
+                ("ssmith", "SSMITH", _OTHER_PRIVATELINK, "PUBLIC"),
+            ],
+            id="saved-hosts-differ",
+        ),
+    ],
+)
+def test_a_bare_login_on_connector_4_never_guesses_a_host(
+    runner, config_file, monkeypatch, saved
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
-    host = "myorg-myacct.privatelink.snowflakecomputing.com"
-    config = _SAVED_LOCAL_OAUTH.replace(
-        'user = "JDOE"\n',
-        f'user = "JDOE"\nhost = "{host}"\n',
-        1,
-    )
-    with config_file(config) as path:
+    """No host flag and no account URL: sign in on the public host, whatever is saved."""
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    with config_file(_saved_oauth(*saved)) as path:
         with _enable_auth():
             result = runner.invoke_with_config_file(
                 str(path), ["auth", "login", "myorg-myacct"]
@@ -551,49 +706,25 @@ def test_a_bare_login_uses_the_host_stored_for_that_user(
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
-    assert len(calls) == 2
+    assert len(calls) == 1
+    assert "host" not in calls[0]
     assert "role" not in calls[0]
-    assert calls[0]["host"] == host
-    assert calls[0]["oauth_scope"] == "refresh_token"
-    assert calls[1]["user"] == "JDOE"
-    assert "role" not in calls[1]
-    assert calls[1]["oauth_scope"] == "refresh_token"
-    assert calls[1]["host"] == host
-    assert written["connections"]["work"]["host"] == host
-    assert written["connections"]["work"]["role"] == "SYSADMIN"
-    created = written["connections"]["myorg-myacct-JDOE"]
-    assert created["host"] == host
-    assert created["user"] == "JDOE"
-    assert "role" not in created
-    assert set(written["connections"]) == {"work", "keypair", "myorg-myacct-JDOE"}
+    assert "host" not in written["connections"]["myorg-myacct-JDOE"]
+    for name, _user, host, _role in saved:
+        assert written["connections"][name]["host"] == host
 
 
-def test_a_repeat_login_for_the_same_role_uses_the_stored_host(
+def test_a_login_without_a_host_leaves_a_connection_with_a_host_alone(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
-    host = "myorg-myacct.privatelink.snowflakecomputing.com"
-    other = "other.privatelink.snowflakecomputing.com"
-    config = dedent(
-        f"""\
-        [connections.work]
-        account = "myorg-myacct"
-        user = "JDOE"
-        host = "{host}"
-        role = "SYSADMIN"
-        authenticator = "OAUTH_AUTHORIZATION_CODE"
-        client_store_temporary_credential = true
-
-        [connections.analyst]
-        account = "myorg-myacct"
-        user = "JDOE"
-        host = "{other}"
-        role = "ANALYST"
-        authenticator = "OAUTH_AUTHORIZATION_CODE"
-        client_store_temporary_credential = true
-        """
+    """A connection that stores a host is a different connection from one with none."""
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    config = _saved_oauth(
+        ("work", "JDOE", _PRIVATELINK, "SYSADMIN"),
+        ("analyst", "JDOE", _OTHER_PRIVATELINK, "ANALYST"),
     )
     with config_file(config) as path:
+        before = tomlkit.parse(path.read_text())
         with _enable_auth():
             result = runner.invoke_with_config_file(
                 str(path),
@@ -602,44 +733,98 @@ def test_a_repeat_login_for_the_same_role_uses_the_stored_host(
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
+    assert len(calls) == 1
     assert "host" not in calls[0]
     assert calls[0]["role"] == "SYSADMIN"
-    assert calls[1]["host"] == host
-    assert calls[1]["role"] == "SYSADMIN"
-    assert set(written["connections"]) == {"work", "analyst"}
-    assert written["connections"]["work"]["host"] == host
-    assert written["connections"]["work"]["role"] == "SYSADMIN"
-    assert written["connections"]["analyst"]["host"] == other
-    assert written["default_connection_name"] == "work"
+    created = "myorg-myacct-JDOE-SYSADMIN"
+    assert set(written["connections"]) == {"work", "analyst", created}
+    assert "host" not in written["connections"][created]
+    assert written["connections"][created]["role"] == "SYSADMIN"
+    for name in ("work", "analyst"):
+        assert written["connections"][name] == before["connections"][name]
+    assert written["default_connection_name"] == created
 
 
-def test_a_saved_connection_signs_in_and_stores_the_given_host(
+def test_a_login_with_a_host_leaves_a_connection_with_no_host_alone(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
-    host = "myorg-myacct.privatelink.snowflakecomputing.com"
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_SAVED_LOCAL_OAUTH) as path:
+        before = tomlkit.parse(path.read_text())
         with _enable_auth():
             result = runner.invoke_with_config_file(
                 str(path),
-                ["auth", "login", "myorg-myacct", "--role", "SYSADMIN", "--host", host],
+                [
+                    "auth",
+                    "login",
+                    "myorg-myacct",
+                    "--role",
+                    "SYSADMIN",
+                    "--host",
+                    _PRIVATELINK,
+                ],
             )
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
-    assert len(calls) == 2
-    assert "user" not in calls[0]
-    assert calls[0]["host"] == host
-    assert calls[1]["user"] == "JDOE"
-    assert calls[1]["host"] == host
-    connection = written["connections"]["work"]
-    assert connection["host"] == host
-    assert connection["user"] == "JDOE"
+    assert len(calls) == 1
+    assert calls[0]["host"] == _PRIVATELINK
+    created = "myorg-myacct-JDOE-SYSADMIN"
+    assert set(written["connections"]) == {"work", "keypair", created}
+    assert written["connections"][created]["host"] == _PRIVATELINK
+    assert written["connections"]["work"] == before["connections"]["work"]
+    assert "host" not in written["connections"]["work"]
+
+
+def test_a_login_with_the_same_host_updates_that_connection(
+    runner, config_file, monkeypatch
+):
+    """Hosts compare without regard to case, and the matched connection is updated."""
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    config = _saved_oauth(("work", "JDOE", _PRIVATELINK, "SYSADMIN"))
+    with config_file(config) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path),
+                [
+                    "auth",
+                    "login",
+                    "myorg-myacct",
+                    "--role",
+                    "SYSADMIN",
+                    "--host",
+                    _PRIVATELINK.upper(),
+                ],
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    assert set(written["connections"]) == {"work"}
+    assert written["connections"]["work"]["user"] == "JDOE"
+    assert written["default_connection_name"] == "work"
+
+
+def test_a_login_without_a_host_updates_a_connection_with_no_host(
+    runner, config_file, monkeypatch
+):
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    with config_file(_SAVED_LOCAL_OAUTH) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", "--role", "SYSADMIN"]
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert "host" not in calls[0]
     assert set(written["connections"]) == {"work", "keypair"}
+    assert written["connections"]["work"]["database"] == "ANALYTICS"
+    assert written["default_connection_name"] == "work"
 
 
 def test_two_saved_users_on_one_account_still_sign_in(runner, config_file, monkeypatch):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     config = dedent(
         """\
         [connections.jdoe]
@@ -666,13 +851,10 @@ def test_two_saved_users_on_one_account_still_sign_in(runner, config_file, monke
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert "user" not in calls[0]
     assert "role" not in calls[0]
     assert "host" not in calls[0]
-    assert calls[1]["user"] == "JDOE"
-    assert "role" not in calls[1]
-    assert calls[1]["host"] == "myorg-myacct.privatelink.snowflakecomputing.com"
     assert set(written["connections"]) == {"jdoe", "ssmith", "myorg-myacct-JDOE"}
     assert written["connections"]["jdoe"]["user"] == "JDOE"
     assert written["connections"]["jdoe"]["role"] == "SYSADMIN"
@@ -686,7 +868,7 @@ def test_two_saved_users_on_one_account_still_sign_in(runner, config_file, monke
     created = written["connections"]["myorg-myacct-JDOE"]
     assert created["user"] == "JDOE"
     assert "role" not in created
-    assert created["host"] == "myorg-myacct.privatelink.snowflakecomputing.com"
+    assert "host" not in created
     assert written["default_connection_name"] == "myorg-myacct-JDOE"
 
 
@@ -737,7 +919,7 @@ def test_a_rejected_warehouse_database_or_schema_is_not_stored(
     [([], 1), (["--enhanced-exit-codes"], 3)],
 )
 def test_a_rejected_role_is_not_stored(
-    runner, config_file, monkeypatch, extra, exit_code
+    runner, config_file, monkeypatch, token_cache, extra, exit_code
 ):
     calls: list[dict] = []
 
@@ -767,6 +949,7 @@ def test_a_rejected_role_is_not_stored(
     assert "ANALYST" in panel
     assert "Check the account and try again." in panel
     assert after == before
+    assert token_cache.stored == []
     assert len(calls) == 1
     assert "user" not in calls[0]
     assert calls[0]["role"] == "ANALYST"
@@ -778,7 +961,7 @@ def test_a_rejected_role_is_not_stored(
 def test_a_passed_role_or_warehouse_is_stored_after_sign_in(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_SAVED_LOCAL_OAUTH) as path:
         with _enable_auth():
             result = runner.invoke_with_config_file(
@@ -800,11 +983,9 @@ def test_a_passed_role_or_warehouse_is_stored_after_sign_in(
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert "user" not in calls[0]
     assert calls[0]["client_store_temporary_credential"] is False
-    assert calls[1]["user"] == "JDOE"
-    assert calls[1]["client_store_temporary_credential"] is True
     for call in calls:
         assert call["role"] == "ANALYST"
         assert call["oauth_scope"] == "refresh_token session:role:ANALYST"
@@ -841,7 +1022,7 @@ def test_a_passed_role_or_warehouse_is_stored_after_sign_in(
 def test_clear_flags_remove_a_stored_connection_field(
     runner, config_file, monkeypatch, flag, removed, kept_field, kept_value
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_SAVED_LOCAL_OAUTH) as path:
         with _enable_auth():
             result = runner.invoke_with_config_file(
@@ -851,9 +1032,8 @@ def test_clear_flags_remove_a_stored_connection_field(
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert "user" not in calls[0]
-    assert calls[1]["user"] == "JDOE"
     for call in calls:
         assert call["role"] == "SYSADMIN"
     connection = written["connections"]["work"]
@@ -874,7 +1054,7 @@ def test_clear_flags_remove_a_stored_connection_field(
 def test_a_value_and_its_clear_flag_write_nothing(
     runner, config_file, monkeypatch, value_flag, value, clear_flag
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_SAVED_LOCAL_OAUTH) as path:
         before = path.read_text()
         with _enable_auth():
@@ -895,7 +1075,7 @@ def test_a_value_and_its_clear_flag_write_nothing(
 def test_a_new_login_checks_warehouse_database_and_schema(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_OTHER_CONNECTION) as path:
         with _enable_auth():
             result = runner.invoke_with_config_file(
@@ -917,7 +1097,7 @@ def test_a_new_login_checks_warehouse_database_and_schema(
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
-    assert len(calls) == 2
+    assert len(calls) == 1
     for call in calls:
         assert call["role"] == "ANALYST"
         assert call["oauth_scope"] == "refresh_token session:role:ANALYST"
@@ -938,7 +1118,7 @@ def test_a_new_login_checks_warehouse_database_and_schema(
 def test_a_login_with_no_role_targets_the_role_less_connection(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_SAVED_LOCAL_OAUTH) as path:
         before = tomlkit.parse(path.read_text())
         before_work = dict(before["connections"]["work"])
@@ -949,7 +1129,7 @@ def test_a_login_with_no_role_targets_the_role_less_connection(
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
-    assert len(calls) == 2
+    assert len(calls) == 1
     for call in calls:
         assert "role" not in call
         assert call["oauth_scope"] == "refresh_token"
@@ -968,7 +1148,7 @@ def test_a_login_with_no_role_targets_the_role_less_connection(
 
 
 def test_a_different_role_writes_a_new_connection(runner, config_file, monkeypatch):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_SAVED_LOCAL_OAUTH) as path:
         before = tomlkit.parse(path.read_text())
         before_work = dict(before["connections"]["work"])
@@ -981,7 +1161,7 @@ def test_a_different_role_writes_a_new_connection(runner, config_file, monkeypat
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
-    assert len(calls) == 2
+    assert len(calls) == 1
     for call in calls:
         assert call["role"] == "ANALYST"
         assert call["oauth_scope"] == "refresh_token session:role:ANALYST"
@@ -1001,7 +1181,7 @@ def test_a_different_role_writes_a_new_connection(runner, config_file, monkeypat
 
 
 def test_clear_role_is_rejected_and_writes_nothing(runner, config_file, monkeypatch):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_SAVED_LOCAL_OAUTH) as path:
         before = path.read_text()
         with _enable_auth():
@@ -1019,14 +1199,16 @@ def test_clear_role_is_rejected_and_writes_nothing(runner, config_file, monkeypa
 
 @pytest.mark.parametrize(
     ("version", "writes_refresh_flag"),
-    [("4.7.5", True), ("5.1.0", False)],
+    [("4.8.1", True), ("5.1.0", False)],
 )
 def test_login_stores_refresh_settings_and_a_later_command_keeps_them(
     runner, config_file, monkeypatch, version, writes_refresh_flag
 ):
     """Login writes the refresh defaults. A later command sends those stored values."""
     _connector_version(monkeypatch, version)
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(
+        monkeypatch, ["JDOE"] if writes_refresh_flag else ["JDOE", "JDOE"]
+    )
     saved = dedent(
         """\
         [connections.work]
@@ -1076,9 +1258,11 @@ def test_login_stores_refresh_settings_and_a_later_command_keeps_them(
     assert calls[0]["client_store_temporary_credential"] is False
     assert calls[0]["role"] == "SYSADMIN"
     assert calls[0]["oauth_scope"] == "refresh_token session:role:SYSADMIN"
-    assert calls[1]["client_store_temporary_credential"] is True
-    assert calls[1]["role"] == "SYSADMIN"
-    assert calls[1]["oauth_scope"] == "refresh_token session:role:SYSADMIN"
+    assert len(calls) == (1 if writes_refresh_flag else 2)
+    for call in calls[1:]:
+        assert call["client_store_temporary_credential"] is True
+        assert call["role"] == "SYSADMIN"
+        assert call["oauth_scope"] == "refresh_token session:role:SYSADMIN"
     for call in calls:
         _assert_refresh_flag(call, writes_refresh_flag)
     connection = written["connections"]["work"]
@@ -1110,7 +1294,7 @@ def _assert_refresh_flag(mapping, enabled: bool) -> None:
 def test_login_does_not_clear_database_or_schema_on_an_existing_connection(
     runner, config_file, monkeypatch
 ):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    _patch_sign_in(monkeypatch, ["JDOE"])
     config = dedent(
         """\
         [connections.myorg-myacct]
@@ -1145,10 +1329,10 @@ def test_login_does_not_clear_database_or_schema_on_an_existing_connection(
     assert written["default_connection_name"] == "myorg-myacct-JDOE"
 
 
-def test_a_bare_account_login_uses_the_host_already_stored(
+def test_a_bare_account_login_does_not_borrow_the_host_of_the_account_named_connection(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     stored_host = "myorg-myacct.privatelink.snowflakecomputing.com"
     config = dedent(
         f"""\
@@ -1168,18 +1352,15 @@ def test_a_bare_account_login_uses_the_host_already_stored(
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
-    assert calls[0]["host"] == stored_host
+    assert "host" not in calls[0]
     assert calls[0]["client_store_temporary_credential"] is False
-    assert calls[1]["host"] == stored_host
-    assert calls[1]["user"] == "JDOE"
-    assert calls[1]["client_store_temporary_credential"] is True
     kept = written["connections"]["myorg-myacct"]
     assert kept["host"] == stored_host
     assert kept["user"] == "OLD"
     assert kept["database"] == "ANALYTICS"
     assert kept["authenticator"] == "SNOWFLAKE_JWT"
     created = written["connections"]["myorg-myacct-JDOE"]
-    assert created["host"] == stored_host
+    assert "host" not in created
     assert created["user"] == "JDOE"
     assert "database" not in created
     assert created["authenticator"] == "OAUTH_AUTHORIZATION_CODE"
@@ -1187,7 +1368,7 @@ def test_a_bare_account_login_uses_the_host_already_stored(
 
 
 def test_a_host_flag_is_stored_on_the_new_connection(runner, config_file, monkeypatch):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     replacement = "myorg-myacct.snowflakecomputing.mil"
     config = dedent(
         """\
@@ -1208,7 +1389,7 @@ def test_a_host_flag_is_stored_on_the_new_connection(runner, config_file, monkey
 
     assert result.exit_code == 0, result.output
     assert calls[0]["host"] == replacement
-    assert calls[1]["host"] == replacement
+    assert len(calls) == 1
     kept = written["connections"]["myorg-myacct"]
     assert kept["host"] == "myorg-myacct.privatelink.snowflakecomputing.com"
     assert kept["user"] == "OLD"
@@ -1218,14 +1399,10 @@ def test_a_host_flag_is_stored_on_the_new_connection(runner, config_file, monkey
     assert created["user"] == "JDOE"
 
 
-@pytest.mark.parametrize("connector_v5", [False, True])
-def test_login_stores_the_session_user_when_only_the_case_differs(
-    runner, config_file, monkeypatch, connector_v5
+def test_connector_5_stores_the_session_user_when_only_the_case_differs(
+    runner, config_file, monkeypatch
 ):
-    monkeypatch.setattr(
-        "snowflake.cli._plugins.auth.connector_adapter.IS_V5_DRIVER",
-        connector_v5,
-    )
+    _connector_version(monkeypatch, "5.1.0")
     calls = _patch_sign_in(monkeypatch, ["JDOE", "jdoe"])
     with config_file(_OTHER_CONNECTION) as path:
         with _enable_auth():
@@ -1240,10 +1417,28 @@ def test_login_stores_the_session_user_when_only_the_case_differs(
     assert "myorg-myacct-jdoe" not in written["connections"]
 
 
+def test_connector_4_stores_the_login_name_when_current_user_differs_in_case(
+    runner, config_file, monkeypatch
+):
+    _connector_version(monkeypatch, "4.8.1")
+    calls = _patch_sign_in(monkeypatch, ["jdoe"], username="JDOE")
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    assert written["connections"]["myorg-myacct-JDOE"]["user"] == "JDOE"
+    assert "myorg-myacct-jdoe" not in written["connections"]
+
+
 def test_login_prints_an_account_name_that_looks_like_rich_markup(
     runner, config_file, monkeypatch
 ):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    _patch_sign_in(monkeypatch, ["JDOE"])
     account = "org[/x]acct"
     with config_file(_OTHER_CONNECTION) as path:
         with _enable_auth():
@@ -1262,10 +1457,7 @@ def test_login_prints_an_account_name_that_looks_like_rich_markup(
 def test_a_quoted_session_user_that_differs_by_case_is_rejected_on_connector_5(
     runner, config_file, monkeypatch
 ):
-    monkeypatch.setattr(
-        "snowflake.cli._plugins.auth.connector_adapter.IS_V5_DRIVER",
-        True,
-    )
+    _connector_version(monkeypatch, "5.1.0")
     _patch_sign_in(monkeypatch, ['"JDoe"', '"jdoe"'])
     with config_file(_OTHER_CONNECTION) as path:
         before = path.read_text()
@@ -1283,14 +1475,11 @@ def test_a_quoted_session_user_that_differs_by_case_is_rejected_on_connector_5(
     assert after == before
 
 
-def test_connector_4_accepts_a_quoted_session_user_that_differs_only_by_case(
+def test_connector_4_stores_a_quoted_login_name_as_written(
     runner, config_file, monkeypatch
 ):
-    monkeypatch.setattr(
-        "snowflake.cli._plugins.auth.connector_adapter.IS_V5_DRIVER",
-        False,
-    )
-    calls = _patch_sign_in(monkeypatch, ['"JDoe"', '"jdoe"'])
+    _connector_version(monkeypatch, "4.8.1")
+    calls = _patch_sign_in(monkeypatch, ['"jdoe"'], username='"JDoe"')
     with config_file(_OTHER_CONNECTION) as path:
         with _enable_auth():
             result = runner.invoke_with_config_file(
@@ -1299,7 +1488,7 @@ def test_connector_4_accepts_a_quoted_session_user_that_differs_only_by_case(
         written = tomlkit.parse(path.read_text())
 
     assert result.exit_code == 0, result.output
-    assert calls[1]["user"] == '"JDoe"'
+    assert len(calls) == 1
     assert written["connections"]['myorg-myacct-"JDoe"']["user"] == '"JDoe"'
 
 
@@ -1307,11 +1496,8 @@ def test_connector_4_accepts_a_quoted_session_user_that_differs_only_by_case(
 def test_a_matching_quoted_session_user_keeps_that_spelling_in_the_name(
     runner, config_file, monkeypatch, connector_v5
 ):
-    monkeypatch.setattr(
-        "snowflake.cli._plugins.auth.connector_adapter.IS_V5_DRIVER",
-        connector_v5,
-    )
-    _patch_sign_in(monkeypatch, ['"JDoe"', '"JDoe"'])
+    _connector_version(monkeypatch, "5.1.0" if connector_v5 else "4.8.1")
+    _patch_sign_in(monkeypatch, ['"JDoe"', '"JDoe"'] if connector_v5 else ['"JDoe"'])
     with config_file(_OTHER_CONNECTION) as path:
         with _enable_auth():
             result = runner.invoke_with_config_file(
@@ -1327,7 +1513,7 @@ def test_a_matching_quoted_session_user_keeps_that_spelling_in_the_name(
 def test_two_people_on_one_account_get_different_connection_names(
     runner, config_file, monkeypatch
 ):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE", "SSMITH", "SSMITH"])
+    _patch_sign_in(monkeypatch, ["JDOE", "SSMITH"])
     with config_file(_OTHER_CONNECTION) as path:
         with _enable_auth():
             first = runner.invoke_with_config_file(
@@ -1361,7 +1547,7 @@ def test_two_people_on_one_account_get_different_connection_names(
 def test_a_taken_derived_name_gets_a_short_suffix_and_is_printed(
     runner, config_file, monkeypatch, role_args, taken_name
 ):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    _patch_sign_in(monkeypatch, ["JDOE"])
     config = dedent(
         f"""\
         [connections.{taken_name}]
@@ -1398,7 +1584,7 @@ def test_a_taken_derived_name_gets_a_short_suffix_and_is_printed(
 def test_an_explicit_connection_name_is_what_gets_written(
     runner, config_file, monkeypatch
 ):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_OTHER_CONNECTION) as path:
         with _enable_auth():
             result = runner.invoke_with_config_file(
@@ -1416,7 +1602,7 @@ def test_an_explicit_connection_name_is_what_gets_written(
 
 
 def test_a_blank_connection_name_writes_nothing(runner, config_file, monkeypatch):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_OTHER_CONNECTION) as path:
         before = path.read_text()
         with _enable_auth():
@@ -1435,7 +1621,7 @@ def test_a_blank_connection_name_writes_nothing(runner, config_file, monkeypatch
 def test_an_explicit_name_owned_by_another_authenticator_stops_before_sign_in(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_OTHER_CONNECTION) as path:
         before = path.read_text()
         with _enable_auth():
@@ -1457,7 +1643,7 @@ def test_an_explicit_name_owned_by_another_authenticator_stops_before_sign_in(
 def test_an_explicit_name_for_a_different_user_and_account_stops_after_sign_in(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     config = dedent(
         """\
         [connections.shared]
@@ -1479,17 +1665,17 @@ def test_an_explicit_name_for_a_different_user_and_account_stops_after_sign_in(
     assert result.exit_code != 0, result.output
     flat = _panel_text(result.output)
     assert "shared" in flat
-    assert "different user, account, or role" in flat
+    assert "different user, account, role, or host" in flat
     assert "Choose a different connection name." in flat
-    assert len(calls) == 2
-    assert calls[1]["user"] == "JDOE"
+    assert len(calls) == 1
     assert after == before
+    assert calls.cache.stored == []
 
 
 def test_an_explicit_name_for_another_user_on_the_same_account_writes_nothing(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     config = dedent(
         """\
         [connections.ssmith]
@@ -1512,11 +1698,11 @@ def test_an_explicit_name_for_another_user_on_the_same_account_writes_nothing(
     assert result.exit_code != 0, result.output
     flat = _panel_text(result.output)
     assert "ssmith" in flat
-    assert "different user, account, or role" in flat
-    assert len(calls) == 2
+    assert "different user, account, role, or host" in flat
+    assert len(calls) == 1
     assert "user" not in calls[0]
-    assert calls[1]["user"] == "JDOE"
     assert after == before
+    assert calls.cache.stored == []
 
 
 _RENAME_CONNECTION = dedent(
@@ -1551,7 +1737,7 @@ def _tty(monkeypatch, interactive: bool) -> None:
 def test_a_terminal_rename_moves_the_default_when_the_old_name_was_the_default(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     _tty(monkeypatch, True)
     with config_file(_RENAME_CONNECTION) as path:
         with _enable_auth():
@@ -1573,7 +1759,7 @@ def test_a_terminal_rename_moves_the_default_when_the_old_name_was_the_default(
     assert result.exit_code == 0, result.output
     assert "Rename connection work to personal?" in result.output
     assert "[y/N]" in result.output
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert "work" not in written["connections"]
     personal = written["connections"]["personal"]
     assert personal["user"] == "JDOE"
@@ -1590,7 +1776,7 @@ def test_a_terminal_rename_moves_the_default_when_the_old_name_was_the_default(
 def test_accepting_a_rename_sets_the_default_when_the_old_name_was_not(
     runner, config_file, monkeypatch
 ):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    _patch_sign_in(monkeypatch, ["JDOE"])
     _tty(monkeypatch, True)
     config = dedent(
         """\
@@ -1636,7 +1822,7 @@ def test_accepting_a_rename_sets_the_default_when_the_old_name_was_not(
 
 
 def test_declining_a_rename_keeps_the_old_name(runner, config_file, monkeypatch):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     _tty(monkeypatch, True)
     with config_file(_RENAME_CONNECTION) as path:
         with _enable_auth():
@@ -1658,9 +1844,8 @@ def test_declining_a_rename_keeps_the_old_name(runner, config_file, monkeypatch)
     assert result.exit_code == 0, result.output
     assert "Rename connection work to personal?" in result.output
     assert "[y/N]" in result.output
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert "user" not in calls[0]
-    assert calls[1]["user"] == "JDOE"
     assert set(written["connections"]) == {"work", "keypair"}
     assert written["connections"]["work"]["database"] == "ANALYTICS"
     assert written["connections"]["work"]["user"] == "JDOE"
@@ -1671,7 +1856,7 @@ def test_declining_a_rename_keeps_the_old_name(runner, config_file, monkeypatch)
 def test_with_no_terminal_the_original_name_stays_and_login_says_so(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     _tty(monkeypatch, False)
     with config_file(_RENAME_CONNECTION) as path:
         with _enable_auth():
@@ -1693,16 +1878,15 @@ def test_with_no_terminal_the_original_name_stays_and_login_says_so(
     assert "Kept connection name work." in result.output
     assert "A terminal is required to rename it to personal." in result.output
     assert "Rename connection" not in result.output
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert "user" not in calls[0]
-    assert calls[1]["user"] == "JDOE"
     assert set(written["connections"]) == {"work", "keypair"}
     assert written["connections"]["work"]["role"] == "SYSADMIN"
     assert written["default_connection_name"] == "work"
 
 
 def test_the_same_connection_name_does_not_ask(runner, config_file, monkeypatch):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    _patch_sign_in(monkeypatch, ["JDOE"])
     _tty(monkeypatch, True)
     with config_file(_RENAME_CONNECTION) as path:
         with _enable_auth():
@@ -1730,7 +1914,7 @@ def test_the_same_connection_name_does_not_ask(runner, config_file, monkeypatch)
 def test_a_derived_name_includes_the_role_when_one_is_passed(
     runner, config_file, monkeypatch
 ):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE", "JDOE", "JDOE"])
+    _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
     with config_file(_OTHER_CONNECTION) as path:
         with _enable_auth():
             bare = runner.invoke_with_config_file(
@@ -1767,7 +1951,7 @@ def test_a_derived_name_includes_the_role_when_one_is_passed(
 def test_an_unquoted_role_matches_without_case_and_a_quoted_role_matches_exactly(
     runner, config_file, monkeypatch, stored_role, passed_role, same_connection
 ):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    _patch_sign_in(monkeypatch, ["JDOE"])
     config = dedent(
         f"""\
         [connections.work]
@@ -1811,7 +1995,7 @@ def test_an_unquoted_role_matches_without_case_and_a_quoted_role_matches_exactly
 def test_an_explicit_name_for_a_different_role_writes_nothing(
     runner, config_file, monkeypatch, saved_role, role_args
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     lines = [
         "[connections.work]",
         'account = "myorg-myacct"',
@@ -1845,138 +2029,17 @@ def test_an_explicit_name_for_a_different_role_writes_nothing(
     assert result.exit_code == 1, result.output
     flat = _panel_text(result.output)
     assert "work" in flat
-    assert "different user, account, or role" in flat
+    assert "different user, account, role, or host" in flat
     assert "Choose a different connection name." in flat
-    assert len(calls) == 2
-    assert calls[1]["user"] == "JDOE"
+    assert len(calls) == 1
     assert after == before
-
-
-def test_a_bare_login_sends_the_host_every_local_oauth_connection_shares(
-    runner, config_file, monkeypatch
-):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
-    host = "myorg-myacct.privatelink.snowflakecomputing.com"
-    config = dedent(
-        f"""\
-        [connections.jdoe]
-        account = "myorg-myacct"
-        user = "JDOE"
-        host = "{host}"
-        role = "SYSADMIN"
-        authenticator = "OAUTH_AUTHORIZATION_CODE"
-        client_store_temporary_credential = true
-
-        [connections.ssmith]
-        account = "myorg-myacct"
-        user = "SSMITH"
-        host = "{host}"
-        role = "PUBLIC"
-        authenticator = "OAUTH_AUTHORIZATION_CODE"
-        client_store_temporary_credential = true
-        """
-    )
-    with config_file(config) as path:
-        with _enable_auth():
-            result = runner.invoke_with_config_file(
-                str(path), ["auth", "login", "myorg-myacct"]
-            )
-        written = tomlkit.parse(path.read_text())
-
-    assert result.exit_code == 0, result.output
-    assert calls[0]["host"] == host
-    assert "role" not in calls[0]
-    assert calls[1]["host"] == host
-    assert "role" not in calls[1]
-    assert written["connections"]["jdoe"]["role"] == "SYSADMIN"
-    assert written["connections"]["ssmith"]["role"] == "PUBLIC"
-    assert written["connections"]["myorg-myacct-JDOE"]["host"] == host
-    assert "role" not in written["connections"]["myorg-myacct-JDOE"]
-
-
-def test_a_bare_login_uses_the_account_named_host_when_saved_hosts_differ(
-    runner, config_file, monkeypatch
-):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
-    account_host = "account.privatelink.snowflakecomputing.com"
-    other_host = "other.privatelink.snowflakecomputing.com"
-    config = dedent(
-        f"""\
-        [connections.myorg-myacct]
-        account = "myorg-myacct"
-        user = "JDOE"
-        host = "{account_host}"
-        role = "SYSADMIN"
-        authenticator = "OAUTH_AUTHORIZATION_CODE"
-        client_store_temporary_credential = true
-
-        [connections.ssmith]
-        account = "myorg-myacct"
-        user = "SSMITH"
-        host = "{other_host}"
-        role = "PUBLIC"
-        authenticator = "OAUTH_AUTHORIZATION_CODE"
-        client_store_temporary_credential = true
-        """
-    )
-    with config_file(config) as path:
-        with _enable_auth():
-            result = runner.invoke_with_config_file(
-                str(path), ["auth", "login", "myorg-myacct"]
-            )
-        written = tomlkit.parse(path.read_text())
-
-    assert result.exit_code == 0, result.output
-    assert calls[0]["host"] == account_host
-    assert "role" not in calls[0]
-    created = written["connections"]["myorg-myacct-JDOE"]
-    assert created["host"] == account_host
-    assert "role" not in created
-    assert written["connections"]["myorg-myacct"]["role"] == "SYSADMIN"
-    assert written["connections"]["myorg-myacct"]["host"] == account_host
-    assert written["connections"]["ssmith"]["host"] == other_host
-
-
-def test_a_bare_login_omits_the_host_when_saved_hosts_differ(
-    runner, config_file, monkeypatch
-):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
-    config = dedent(
-        """\
-        [connections.jdoe]
-        account = "myorg-myacct"
-        user = "JDOE"
-        host = "jdoe.privatelink.snowflakecomputing.com"
-        role = "SYSADMIN"
-        authenticator = "OAUTH_AUTHORIZATION_CODE"
-        client_store_temporary_credential = true
-
-        [connections.ssmith]
-        account = "myorg-myacct"
-        user = "SSMITH"
-        host = "ssmith.privatelink.snowflakecomputing.com"
-        role = "PUBLIC"
-        authenticator = "OAUTH_AUTHORIZATION_CODE"
-        client_store_temporary_credential = true
-        """
-    )
-    with config_file(config) as path:
-        with _enable_auth():
-            result = runner.invoke_with_config_file(
-                str(path), ["auth", "login", "myorg-myacct"]
-            )
-
-    assert result.exit_code == 0, result.output
-    assert "host" not in calls[0]
-    assert "role" not in calls[0]
-    assert calls[1]["host"] == "jdoe.privatelink.snowflakecomputing.com"
-    assert "role" not in calls[1]
+    assert calls.cache.stored == []
 
 
 def test_a_new_role_stores_only_the_context_this_login_names(
     runner, config_file, monkeypatch
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     host = "myorg-myacct.privatelink.snowflakecomputing.com"
     config = dedent(
         f"""\
@@ -2003,14 +2066,14 @@ def test_a_new_role_stores_only_the_context_this_login_names(
     assert result.exit_code == 0, result.output
     for call in calls:
         assert call["role"] == "ANALYST"
-        assert call["host"] == host
+        assert "host" not in call
         assert "warehouse" not in call
         assert "database" not in call
         assert "schema" not in call
     assert dict(written["connections"]["plain"]) == before_plain
     created = written["connections"]["myorg-myacct-JDOE-ANALYST"]
     assert created["role"] == "ANALYST"
-    assert created["host"] == host
+    assert "host" not in created
     assert "warehouse" not in created
     assert "database" not in created
     assert "schema" not in created
@@ -2026,7 +2089,7 @@ def test_a_new_role_stores_only_the_context_this_login_names(
 def test_a_saved_connection_matches_by_its_stored_role(
     runner, config_file, monkeypatch, args, updated, untouched
 ):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    _patch_sign_in(monkeypatch, ["JDOE"])
     config = dedent(
         """\
         [connections.work]
@@ -2074,7 +2137,7 @@ def test_a_saved_connection_matches_by_its_stored_role(
 def test_a_role_with_markup_or_quotes_is_printed_and_stored(
     runner, config_file, monkeypatch, role
 ):
-    _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_OTHER_CONNECTION) as path:
         with _enable_auth():
             result = runner.invoke_with_config_file(
@@ -2101,7 +2164,7 @@ def test_a_role_with_markup_or_quotes_is_printed_and_stored(
 def test_a_blank_role_writes_nothing(
     runner, config_file, monkeypatch, role, extra, exit_code
 ):
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
     with config_file(_SAVED_LOCAL_OAUTH) as path:
         before = path.read_text()
         with _enable_auth():
@@ -2115,3 +2178,784 @@ def test_a_blank_role_writes_nothing(
     assert "Role is blank. Enter a role, or omit --role." in result.output
     assert calls == []
     assert after == before
+
+
+# ---- one sign-in on connector 4 -------------------------------------------
+
+_SINGLE_SIGN_IN_BASE = {
+    "account": "myorg-myacct",
+    "authenticator": "OAUTH_AUTHORIZATION_CODE",
+    "application": "SNOWCLI.AUTH.LOGIN",
+    "client_store_temporary_credential": False,
+    "oauth_scope": "refresh_token",
+    "oauth_enable_refresh_tokens": True,
+}
+
+
+def _access_key(user: str = "JDOE", host: str = _IDP_HOST) -> TokenKey:
+    return TokenKey(user, host, TokenType.OAUTH_ACCESS_TOKEN)
+
+
+def _refresh_key(user: str = "JDOE", host: str = _IDP_HOST) -> TokenKey:
+    return TokenKey(user, host, TokenType.OAUTH_REFRESH_TOKEN)
+
+
+@pytest.mark.parametrize(
+    ("config", "args", "extra_kwargs"),
+    [
+        pytest.param(_OTHER_CONNECTION, [], {}, id="first-login"),
+        pytest.param(
+            _SAVED_LOCAL_OAUTH,
+            ["--role", "SYSADMIN"],
+            {
+                "role": "SYSADMIN",
+                "oauth_scope": "refresh_token session:role:SYSADMIN",
+                "validate_default_parameters": True,
+            },
+            id="repeat-login-with-a-cached-session",
+        ),
+        pytest.param(
+            _OTHER_CONNECTION,
+            [
+                "--role",
+                "ANALYST",
+                "--warehouse",
+                "WH",
+                "--database",
+                "DB",
+                "--schema",
+                "SC",
+            ],
+            {
+                "role": "ANALYST",
+                "oauth_scope": "refresh_token session:role:ANALYST",
+                "warehouse": "WH",
+                "database": "DB",
+                "schema": "SC",
+                "validate_default_parameters": True,
+            },
+            id="role-warehouse-database-and-schema",
+        ),
+    ],
+)
+def test_login_connects_once_with_no_user_and_no_caching(
+    runner, config_file, monkeypatch, token_cache, config, args, extra_kwargs
+):
+    """AC-1: one connect, no user, no caching. The kwargs match the old caching connect."""
+    _connector_version(monkeypatch, "4.8.1")
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    # A session for this user is already cached from an earlier login. Login
+    # never reads it, so the connect is the same.
+    token_cache.stored.append((_access_key(), "old-access-token"))
+    with config_file(config) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", *args]
+            )
+
+    assert result.exit_code == 0, result.output
+    assert calls == [{**_SINGLE_SIGN_IN_BASE, **extra_kwargs}]
+
+
+def test_login_asks_for_the_redirect_url_once_when_there_is_no_browser(
+    runner, config_file, monkeypatch
+):
+    """AC-1, paste path: the connector's own prompt is the only one, and it runs once."""
+    _connector_version(monkeypatch, "4.8.1")
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    pasted: list[str] = []
+    real_connect = snowflake.connector.connect
+
+    def connect_without_a_browser(**kwargs):
+        connection = real_connect(**kwargs)
+        pasted.append(input("Enter the URL the OAuth flow redirected you to: "))
+        return connection
+
+    monkeypatch.setattr(
+        "snowflake.cli._plugins.auth.connector_oauth.snowflake.connector.connect",
+        connect_without_a_browser,
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "http://localhost/?code=x")
+    monkeypatch.setattr(webbrowser, "open", lambda *_a, **_k: False)
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    assert pasted == ["http://localhost/?code=x"]
+    assert "Enter user" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("username", "current_user", "stored_user"),
+    [
+        pytest.param(_SAME_AS_USER, "JDOE", "JDOE", id="response-username"),
+        pytest.param("J_DOE", "JDOE", "J_DOE", id="login-name-beats-current-user"),
+        pytest.param(None, "JDOE", "JDOE", id="no-username-field"),
+        pytest.param("", "JDOE", "JDOE", id="blank-username"),
+        pytest.param("   ", "JDOE", "JDOE", id="whitespace-username"),
+    ],
+)
+def test_the_stored_user_is_the_token_response_username_or_current_user(
+    runner, config_file, monkeypatch, username, current_user, stored_user
+):
+    """AC-2: the login name, else CURRENT_USER() on the same connection. One connect."""
+    calls = _patch_sign_in(monkeypatch, [current_user], username=username)
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    name = f"myorg-myacct-{stored_user}"
+    assert written["connections"][name]["user"] == stored_user
+    assert written["default_connection_name"] == name
+
+
+@pytest.mark.parametrize(
+    ("refresh_token", "host_args", "idp_host"),
+    [
+        pytest.param("refresh-token-1", [], _IDP_HOST, id="access-and-refresh"),
+        pytest.param(None, [], _IDP_HOST, id="no-refresh-token"),
+        pytest.param(
+            "refresh-token-1",
+            ["--host", "myorg-myacct.privatelink.snowflakecomputing.com"],
+            "myorg-myacct.privatelink.snowflakecomputing.com",
+            id="idp-host-of-the-sign-in",
+        ),
+    ],
+)
+def test_login_stores_the_tokens_under_the_user_and_idp_host(
+    runner, config_file, monkeypatch, refresh_token, host_args, idp_host
+):
+    """AC-3: store under (user, IdP host, type). Never remove."""
+    calls = _patch_sign_in(monkeypatch, ["JDOE"], refresh_token=refresh_token)
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", *host_args]
+            )
+
+    assert result.exit_code == 0, result.output
+    expected = [(_access_key("JDOE", idp_host), "access-token-1")]
+    if refresh_token is not None:
+        expected.append((_refresh_key("JDOE", idp_host), refresh_token))
+    assert calls.cache.stored == expected
+    assert calls.cache.removed == []
+
+
+@pytest.mark.parametrize(
+    "host_args", [[], ["--host", "acct.qa6.snowflakecomputing.com"]]
+)
+def test_a_later_command_asks_the_cache_for_the_tokens_login_stored(
+    runner, config_file, monkeypatch, host_args
+):
+    """AC-4: user and host on the written connection build the stored cache key."""
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            login = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", *host_args]
+            )
+        later_calls: list[dict] = []
+
+        def later_connect(**kwargs):
+            later_calls.append(kwargs)
+            raise DatabaseError(msg="stop after the later connect", errno=250001)
+
+        monkeypatch.setattr(
+            "snowflake.cli._app.snow_connector.snowflake.connector.connect",
+            later_connect,
+        )
+        later = runner.invoke_with_config_file(
+            str(path), ["sql", "-q", "select 1", "--connection", "myorg-myacct-JDOE"]
+        )
+
+    assert login.exit_code == 0, login.output
+    assert later.exit_code != 0, later.output
+    assert len(later_calls) == 1
+    sent = later_calls[0]
+    host = sent.get("host") or f"{sent['account']}.snowflakecomputing.com"
+    key = TokenKey(sent["user"], host, TokenType.OAUTH_ACCESS_TOKEN)
+    assert key.string_key() in calls.cache.string_keys()
+    assert sent["client_store_temporary_credential"] is True
+
+
+def test_a_later_command_reads_the_tokens_of_the_connection_login_wrote_without_a_host(
+    runner, config_file, monkeypatch
+):
+    """A saved connection has a host, so login writes a new one with none.
+
+    The token key login stores must equal the key a later command on the new
+    connection reads, with no host to send. The saved connection is untouched.
+    """
+    config = _saved_oauth(("work", "JDOE", _PRIVATELINK, "SYSADMIN"))
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    created = "myorg-myacct-JDOE-SYSADMIN"
+    with config_file(config) as path:
+        with _enable_auth():
+            login = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", "--role", "SYSADMIN"]
+            )
+        later_calls: list[dict] = []
+
+        def later_connect(**kwargs):
+            later_calls.append(kwargs)
+            raise DatabaseError(msg="stop after the later connect", errno=250001)
+
+        monkeypatch.setattr(
+            "snowflake.cli._app.snow_connector.snowflake.connector.connect",
+            later_connect,
+        )
+        later = runner.invoke_with_config_file(
+            str(path), ["sql", "-q", "select 1", "--connection", created]
+        )
+
+    assert login.exit_code == 0, login.output
+    assert later.exit_code != 0, later.output
+    sent = later_calls[0]
+    assert "host" not in sent
+    key = TokenKey(
+        sent["user"],
+        f"{sent['account']}.snowflakecomputing.com",
+        TokenType.OAUTH_ACCESS_TOKEN,
+    )
+    assert key.string_key() in calls.cache.string_keys()
+    assert calls.cache.removed == []
+
+
+def test_a_connection_on_another_host_is_not_matched_by_the_sign_in_host(
+    runner, config_file, monkeypatch
+):
+    """AC-5: a login on a new host writes a new connection and tokens for that host."""
+    new_host = "myorg-myacct.snowflakecomputing.mil"
+    config = _saved_oauth(("work", "JDOE", _PRIVATELINK, "SYSADMIN"))
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    with config_file(config) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path),
+                [
+                    "auth",
+                    "login",
+                    "myorg-myacct",
+                    "--role",
+                    "SYSADMIN",
+                    "--host",
+                    new_host,
+                ],
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert calls[0]["host"] == new_host
+    assert written["connections"]["work"]["host"] == _PRIVATELINK
+    assert written["connections"]["myorg-myacct-JDOE-SYSADMIN"]["host"] == new_host
+    assert calls.cache.stored[0][0] == _access_key("JDOE", new_host)
+
+
+@pytest.mark.parametrize(
+    ("extra", "exit_code"),
+    [([], 1), (["--enhanced-exit-codes"], 3)],
+)
+def test_a_failed_sign_in_exits_nonzero_and_caches_nothing(
+    runner, config_file, monkeypatch, token_cache, extra, exit_code
+):
+    """AC-6: the failure message, the exit code, an unchanged config, no cache entry."""
+
+    def connect(**_kwargs):
+        raise SnowflakeError("The account refused the sign-in.")
+
+    monkeypatch.setattr(
+        "snowflake.cli._plugins.auth.connector_oauth.snowflake.connector.connect",
+        connect,
+    )
+    with config_file(_SAVED_LOCAL_OAUTH) as path:
+        before = path.read_text()
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", *extra]
+            )
+        after = path.read_text()
+
+    assert result.exit_code == exit_code, result.output
+    panel = _panel_text(result.output)
+    assert "Sign-in failed: The account refused the sign-in." in panel
+    assert "Check the account and try again." in panel
+    assert after == before
+    assert token_cache.stored == []
+
+
+@pytest.mark.parametrize("current_user", ["", "   "])
+def test_a_sign_in_with_no_user_writes_nothing(
+    runner, config_file, monkeypatch, token_cache, current_user
+):
+    """AC-7: no username and a blank CURRENT_USER() is an error and writes nothing."""
+    calls = _patch_sign_in(monkeypatch, [current_user], username=None)
+    with config_file(_OTHER_CONNECTION) as path:
+        before = path.read_text()
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+        after = path.read_text()
+
+    assert result.exit_code == 1, result.output
+    assert "Sign-in did not return a user. Try again." in _panel_text(result.output)
+    assert after == before
+    assert token_cache.stored == []
+    assert [connection.closed for connection in calls.connections] == [True]
+
+
+def test_a_failed_current_user_query_is_a_sign_in_failure_that_writes_nothing(
+    runner, config_file, monkeypatch, token_cache
+):
+    """No username in the token response, and CURRENT_USER() fails: close, write nothing."""
+    calls = _patch_sign_in(
+        monkeypatch,
+        ["JDOE"],
+        username=None,
+        query_error=SnowflakeError("The query was refused."),
+    )
+    with config_file(_OTHER_CONNECTION) as path:
+        before = path.read_text()
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+        after = path.read_text()
+
+    assert result.exit_code == 1, result.output
+    assert "Sign-in failed: The query was refused." in _panel_text(result.output)
+    assert after == before
+    assert token_cache.stored == []
+    assert [connection.closed for connection in calls.connections] == [True]
+
+
+def test_ctrl_c_while_reading_the_session_user_is_a_cancelled_sign_in(
+    runner, config_file, monkeypatch, token_cache
+):
+    """Ctrl+C after the browser step, during CURRENT_USER(): same message, connection closed."""
+    calls = _patch_sign_in(
+        monkeypatch, ["JDOE"], username=None, query_error=KeyboardInterrupt()
+    )
+    with config_file(_OTHER_CONNECTION) as path:
+        before = path.read_text()
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+        after = path.read_text()
+
+    assert result.exit_code == 1, result.output
+    assert "Sign-in failed: Sign-in was cancelled." in _panel_text(result.output)
+    assert after == before
+    assert token_cache.stored == []
+    assert [connection.closed for connection in calls.connections] == [True]
+
+
+_SESSION_NOT_SAVED = (
+    "Could not save the sign-in session, so the next command opens the browser again."
+)
+
+
+def _ends_with_session_note(output: str) -> bool:
+    """The note closes the message, after the sentence that says the login worked."""
+    flat = " ".join(output.split())
+    return flat.endswith(_SESSION_NOT_SAVED) and flat.index("Wrote connection") == 0
+
+
+@pytest.mark.parametrize("silent", [[], ["--silent"]])
+def test_a_token_cache_failure_still_writes_the_connection(
+    runner, config_file, monkeypatch, silent
+):
+    """AC-9: the connection and default are written, exit 0, the note follows, no token leaks."""
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    calls.cache.error = PermissionError("keychain denied for access-token-1")
+    logged: list[str] = []
+    monkeypatch.setattr(
+        "snowflake.cli._plugins.auth.manager.log",
+        SimpleNamespace(
+            debug=lambda message, *args, **_kwargs: logged.append(message % args)
+        ),
+    )
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", *silent]
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert written["default_connection_name"] == "myorg-myacct-JDOE"
+    assert written["connections"]["myorg-myacct-JDOE"]["user"] == "JDOE"
+    assert _ends_with_session_note(result.output)
+    assert "Wrote connection myorg-myacct-JDOE" in result.output
+    assert len(logged) == 1
+    assert "PermissionError" in logged[0]
+    assert "keychain denied" in logged[0]
+    for token in ("access-token-1", "refresh-token-1"):
+        assert token not in result.output
+        assert token not in logged[0]
+
+
+def test_a_cache_that_swallows_the_write_still_says_the_session_is_not_saved(
+    runner, config_file, monkeypatch
+):
+    """The connector's caches hide their own failures, so login reads each token back."""
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    calls.cache.keeps_nothing = True
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert _ends_with_session_note(result.output)
+    assert written["default_connection_name"] == "myorg-myacct-JDOE"
+
+
+@pytest.mark.parametrize(
+    ("extra", "exit_code"),
+    [([], 1), (["--enhanced-exit-codes"], 3)],
+)
+def test_ctrl_c_during_sign_in_is_a_sign_in_failure_that_writes_nothing(
+    runner, config_file, monkeypatch, token_cache, extra, exit_code
+):
+    def connect(**_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        "snowflake.cli._plugins.auth.connector_oauth.snowflake.connector.connect",
+        connect,
+    )
+    original = AuthByOAuthBase.__dict__["_post_token_request"]
+    with config_file(_OTHER_CONNECTION) as path:
+        before = path.read_text()
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", *extra]
+            )
+        after = path.read_text()
+
+    assert result.exit_code == exit_code, result.output
+    panel = _panel_text(result.output)
+    assert "Sign-in failed: Sign-in was cancelled." in panel
+    assert "Check the account and try again." in panel
+    assert after == before
+    assert token_cache.stored == []
+    assert AuthByOAuthBase.__dict__["_post_token_request"] is original
+
+
+def test_a_sign_in_whose_tokens_were_not_captured_says_the_session_is_not_saved(
+    runner, config_file, monkeypatch, token_cache
+):
+    """The connector hook did not run, so there is nothing to cache. Login still finishes."""
+    calls = _patch_sign_in(monkeypatch, ["JDOE"], capture_tokens=False)
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    assert _ends_with_session_note(result.output)
+    assert token_cache.stored == []
+    assert "changed the default connection to myorg-myacct-JDOE" in result.output
+
+
+def test_a_cache_failure_note_comes_after_the_kept_name_and_success_sentences(
+    runner, config_file, monkeypatch
+):
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    calls.cache.error = OSError("denied")
+    _tty(monkeypatch, False)
+    with config_file(_RENAME_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path),
+                [
+                    "auth",
+                    "login",
+                    "myorg-myacct",
+                    "--role",
+                    "SYSADMIN",
+                    "--connection-name",
+                    "personal",
+                ],
+            )
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert flat.index("Kept connection name work.") < flat.index("Wrote connection")
+    assert flat.index("Wrote connection") < flat.index(_SESSION_NOT_SAVED)
+
+
+def test_connector_5_login_keeps_the_two_sign_in_flow(
+    runner, config_file, monkeypatch, token_cache
+):
+    """AC-10: two connects, the same fields, and nothing written to the token cache."""
+    _connector_version(monkeypatch, "5.1.0")
+    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    host = "myorg-myacct.privatelink.snowflakecomputing.com"
+    config = _SAVED_LOCAL_OAUTH.replace(
+        'user = "JDOE"\n', f'user = "JDOE"\nhost = "{host}"\n', 1
+    )
+    with config_file(config) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", "--role", "SYSADMIN"]
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert result.output.strip().startswith("Wrote connection work")
+    assert len(calls) == 2
+    assert "user" not in calls[0]
+    assert calls[0]["client_store_temporary_credential"] is False
+    assert calls[1]["user"] == "JDOE"
+    assert calls[1]["client_store_temporary_credential"] is True
+    assert "oauth_enable_refresh_tokens" not in calls[0]
+    assert dict(written["connections"]["work"]) == {
+        "account": "myorg-myacct",
+        "user": "JDOE",
+        "host": host,
+        "database": "ANALYTICS",
+        "schema": "PUBLIC",
+        "warehouse": "COMPUTE_WH",
+        "role": "SYSADMIN",
+        "authenticator": "OAUTH_AUTHORIZATION_CODE",
+        "client_store_temporary_credential": True,
+        "oauth_scope": "refresh_token session:role:SYSADMIN",
+    }
+    assert token_cache.stored == []
+
+
+def test_connector_5_keeps_the_stored_host_of_a_matched_connection(
+    runner, config_file, monkeypatch
+):
+    """AC-10: connector 5 still stores the host a matching connection already has."""
+    _connector_version(monkeypatch, "5.1.0")
+    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    old_host = "myorg-myacct.privatelink.snowflakecomputing.com"
+    other = "other.privatelink.snowflakecomputing.com"
+    config = dedent(
+        f"""\
+        [connections.work]
+        account = "myorg-myacct"
+        user = "JDOE"
+        host = "{old_host}"
+        role = "SYSADMIN"
+        authenticator = "OAUTH_AUTHORIZATION_CODE"
+        client_store_temporary_credential = true
+
+        [connections.analyst]
+        account = "myorg-myacct"
+        user = "JDOE"
+        host = "{other}"
+        role = "ANALYST"
+        authenticator = "OAUTH_AUTHORIZATION_CODE"
+        client_store_temporary_credential = true
+        """
+    )
+    with config_file(config) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", "--role", "SYSADMIN"]
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert "host" not in calls[0]
+    assert calls[1]["host"] == old_host
+    assert written["connections"]["work"]["host"] == old_host
+
+
+def _login_on_connector_5(runner, config_file, monkeypatch, config, *args):
+    """Log in as JDOE on connector 5: two connects. Returns the connects and the config."""
+    _connector_version(monkeypatch, "5.1.0")
+    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    with config_file(config) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", *args]
+            )
+        written = tomlkit.parse(path.read_text())
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 2
+    return calls, written
+
+
+def test_connector_5_new_connection_takes_the_host_this_user_already_uses(
+    runner, config_file, monkeypatch
+):
+    """AC-10: both connects and the new connection use the host JDOE's connections share."""
+    config = _saved_oauth(("work", "JDOE", _PRIVATELINK, "SYSADMIN"))
+    calls, written = _login_on_connector_5(runner, config_file, monkeypatch, config)
+
+    assert calls[0]["host"] == _PRIVATELINK
+    assert calls[1]["host"] == _PRIVATELINK
+    assert written["connections"]["myorg-myacct-JDOE"]["host"] == _PRIVATELINK
+
+
+def test_connector_5_does_not_copy_another_persons_host_to_a_new_connection(
+    runner, config_file, monkeypatch
+):
+    """AC-10: the first connect may use a shared host, the connection that caches does not."""
+    config = _saved_oauth(("ssmith", "SSMITH", _PRIVATELINK, "PUBLIC"))
+    calls, written = _login_on_connector_5(runner, config_file, monkeypatch, config)
+
+    assert calls[0]["host"] == _PRIVATELINK
+    assert "host" not in calls[1]
+    assert "host" not in written["connections"]["myorg-myacct-JDOE"]
+    assert written["connections"]["ssmith"]["host"] == _PRIVATELINK
+
+
+def test_connector_5_uses_the_account_named_host_when_saved_hosts_differ(
+    runner, config_file, monkeypatch
+):
+    """AC-10: no shared host, so the connection named for the account decides."""
+    config = _saved_oauth(
+        ("myorg-myacct", "JDOE", _PRIVATELINK, "SYSADMIN"),
+        ("ssmith", "SSMITH", _OTHER_PRIVATELINK, "PUBLIC"),
+    )
+    calls, written = _login_on_connector_5(runner, config_file, monkeypatch, config)
+
+    assert calls[0]["host"] == _PRIVATELINK
+    assert calls[1]["host"] == _PRIVATELINK
+    assert written["connections"]["myorg-myacct-JDOE"]["host"] == _PRIVATELINK
+    assert written["connections"]["ssmith"]["host"] == _OTHER_PRIVATELINK
+
+
+def test_connector_5_uses_the_host_of_an_account_named_connection_of_another_kind(
+    runner, config_file, monkeypatch
+):
+    """AC-10: a key-pair connection named for the account still supplies the host."""
+    config = dedent(
+        f"""\
+        [connections.myorg-myacct]
+        account = "myorg-myacct"
+        user = "SVC"
+        host = "{_PRIVATELINK}"
+        authenticator = "SNOWFLAKE_JWT"
+        """
+    )
+    calls, written = _login_on_connector_5(runner, config_file, monkeypatch, config)
+
+    assert calls[0]["host"] == _PRIVATELINK
+    assert calls[1]["host"] == _PRIVATELINK
+    assert written["connections"]["myorg-myacct-JDOE"]["host"] == _PRIVATELINK
+
+
+def test_connector_5_takes_this_users_host_when_saved_hosts_differ(
+    runner, config_file, monkeypatch
+):
+    """AC-10: no shared host and no account-named connection, so the first connect
+    has no host and the connect that caches takes the host this user already uses."""
+    config = _saved_oauth(
+        ("jdoe", "JDOE", _PRIVATELINK, "SYSADMIN"),
+        ("ssmith", "SSMITH", _OTHER_PRIVATELINK, "PUBLIC"),
+    )
+    calls, written = _login_on_connector_5(runner, config_file, monkeypatch, config)
+
+    assert "host" not in calls[0]
+    assert calls[1]["host"] == _PRIVATELINK
+    assert written["connections"]["myorg-myacct-JDOE"]["host"] == _PRIVATELINK
+    assert written["connections"]["ssmith"]["host"] == _OTHER_PRIVATELINK
+
+
+def test_connector_5_omitted_role_is_not_filled_in_from_a_saved_connection(
+    runner, config_file, monkeypatch
+):
+    """AC-10: no role on either connect, and the role-less connection is its own."""
+    config = _saved_oauth(("work", "JDOE", None, "SYSADMIN"))
+    calls, written = _login_on_connector_5(runner, config_file, monkeypatch, config)
+
+    for call in calls:
+        assert "role" not in call
+        assert call["oauth_scope"] == "refresh_token"
+    assert "role" not in written["connections"]["myorg-myacct-JDOE"]
+    assert written["connections"]["work"]["role"] == "SYSADMIN"
+
+
+def test_connector_5_passed_role_reaches_both_connects(
+    runner, config_file, monkeypatch
+):
+    """AC-10: the role is sent, with its scope, on the discovery and caching connects."""
+    config = _saved_oauth(("other", "SSMITH", None, "PUBLIC"))
+    calls, written = _login_on_connector_5(
+        runner, config_file, monkeypatch, config, "--role", "SYSADMIN"
+    )
+
+    for call in calls:
+        assert call["role"] == "SYSADMIN"
+        assert call["oauth_scope"] == "refresh_token session:role:SYSADMIN"
+    assert written["connections"]["myorg-myacct-JDOE-SYSADMIN"]["role"] == "SYSADMIN"
+
+
+def test_connector_5_host_flag_reaches_both_connects_and_the_connection(
+    runner, config_file, monkeypatch
+):
+    """AC-10: an explicit host wins over every saved host."""
+    config = _saved_oauth(("work", "JDOE", _PRIVATELINK, "SYSADMIN"))
+    calls, written = _login_on_connector_5(
+        runner, config_file, monkeypatch, config, "--host", _OTHER_PRIVATELINK
+    )
+
+    assert calls[0]["host"] == _OTHER_PRIVATELINK
+    assert calls[1]["host"] == _OTHER_PRIVATELINK
+    assert written["connections"]["myorg-myacct-JDOE"]["host"] == _OTHER_PRIVATELINK
+    assert written["connections"]["work"]["host"] == _PRIVATELINK
+
+
+@pytest.mark.parametrize(
+    "username",
+    [
+        "[bold]X[/bold]",
+        "[/x]",
+        'A"B',
+    ],
+)
+def test_a_username_with_markup_or_quotes_prints_literally_and_is_a_valid_name(
+    runner, config_file, monkeypatch, username
+):
+    """AC-14: markup prints as typed and the name stays a valid TOML table name."""
+    _patch_sign_in(monkeypatch, [username])
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+        written = tomlkit.parse(path.read_text())
+
+    name = f"myorg-myacct-{username}"
+    assert result.exit_code == 0, result.output
+    assert f"changed the default connection to {name}" in result.output
+    assert written["connections"][name]["user"] == username
+    assert written["default_connection_name"] == name
+
+
+def test_a_username_with_ansi_escapes_is_not_printed_raw(
+    runner, config_file, monkeypatch
+):
+    username = "JDOE\x1b[31m"
+    _patch_sign_in(monkeypatch, [username])
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert "\x1b" not in result.output
+    assert written["connections"][f"myorg-myacct-{username}"]["user"] == username

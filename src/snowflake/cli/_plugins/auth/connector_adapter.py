@@ -16,11 +16,27 @@
 
 Login goes through this module for every connector API that is not the same
 on both. A move to connector 5 deletes the connector 4 branch in each function.
+
+Connector 4.8.1 cannot cache OAuth tokens for a connect that passes no user,
+and it drops the token response's ``username``. On connector 4 this module
+therefore captures the token response while ``connect()`` runs
+(``connect_capturing_session``) and writes the tokens into the connector's own
+token cache afterwards (``store_session_tokens``). The capture reads private
+connector 4.8.1 internals. The ``==4.8.1`` pin bounds that risk, and a unit
+test fails if the attributes it reads change. None of this runs on connector 5.
 """
 
 from __future__ import annotations
 
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+
+import snowflake.connector
 from snowflake.cli.api.connector_errors import IS_V5_DRIVER
+
+log = logging.getLogger(__name__)
 
 
 def session_user_cache_key(name: str) -> str:
@@ -34,3 +50,129 @@ def session_user_cache_key(name: str) -> str:
             return name
         return name.lower()
     return name.upper()
+
+
+def signs_in_once() -> bool:
+    """Whether login can finish with one ``connect()``.
+
+    Connector 4 does, through ``connect_capturing_session``. Connector 5 has
+    no such API yet, so login signs in twice there.
+    """
+    return not IS_V5_DRIVER
+
+
+class SessionNotCapturedError(Exception):
+    """The token response of the sign-in could not be read.
+
+    Internal. Login turns it into a note on its success message.
+    """
+
+
+class SessionNotStoredError(Exception):
+    """The connector's token cache did not keep the tokens it was given.
+
+    Internal. Login turns it into a note on its success message.
+    """
+
+
+@dataclass
+class SessionTokens:
+    """What one OAuth sign-in returned. Held in memory until it is stored.
+
+    The tokens never reach a log, an error, the output, or telemetry, so the
+    dataclass repr leaves them out.
+    """
+
+    access_token: str | None = field(default=None, repr=False)
+    refresh_token: str | None = field(default=None, repr=False)
+    username: str | None = None
+    idp_host: str | None = None
+
+    def redact(self, text: str) -> str:
+        """``text`` with any token value masked, for a log line."""
+        for secret in (self.access_token, self.refresh_token):
+            if secret:
+                text = text.replace(secret, "***")
+        return text
+
+
+def connect_capturing_session(kwargs: dict[str, Any]) -> tuple[Any, SessionTokens]:
+    """``snowflake.connector.connect(**kwargs)`` plus the token response it used.
+
+    Connector 4 needs a user to build the token cache key, so a connect with
+    no user caches nothing and forgets the tokens before it returns. Reading
+    the response here keeps the tokens, and the ``username`` field the
+    connector parses and drops. The connector patch lasts only for this call.
+    """
+    # Connector 4 only. These modules do not exist on connector 5.
+    from snowflake.connector.auth._oauth_base import AuthByOAuthBase
+
+    tokens = SessionTokens()
+    original = AuthByOAuthBase._post_token_request  # noqa: SLF001
+
+    def capture(self, connection, fields):
+        response = original(self, connection, fields)
+        _record_token_response(tokens, getattr(self, "_idp_host", None), response)
+        return response
+
+    AuthByOAuthBase._post_token_request = capture  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        connection = snowflake.connector.connect(**kwargs)
+    finally:
+        AuthByOAuthBase._post_token_request = original  # type: ignore[method-assign]  # noqa: SLF001
+    return connection, tokens
+
+
+def _record_token_response(tokens: SessionTokens, idp_host: Any, response: Any) -> None:
+    """Remember the last well-formed token response, ignoring anything else."""
+    try:
+        body = json.loads(response.data)
+    except (AttributeError, TypeError, ValueError):
+        return
+    if not isinstance(body, dict) or not isinstance(body.get("access_token"), str):
+        return
+    tokens.access_token = body["access_token"]
+    refresh_token = body.get("refresh_token")
+    tokens.refresh_token = refresh_token if isinstance(refresh_token, str) else None
+    username = body.get("username")
+    tokens.username = username.strip() if isinstance(username, str) else None
+    tokens.idp_host = idp_host if isinstance(idp_host, str) else None
+
+
+def store_session_tokens(user: str, tokens: SessionTokens) -> None:
+    """Put the sign-in's tokens in the connector's token cache for ``user``.
+
+    The keys are the ones a later ``connect(user=..., host=...)`` reads. This
+    only stores. A remove followed by a store breaks the macOS Keychain ACL.
+
+    The connector's caches swallow their own write errors, and a machine with
+    no keyring gets a cache that keeps nothing. So each token is read back.
+    Raises when the tokens were not captured or the cache did not keep them.
+    """
+    # Connector 4 only. This module does not exist on connector 5.
+    from snowflake.connector import token_cache
+
+    if not tokens.access_token or not tokens.idp_host:
+        raise SessionNotCapturedError("The token response was not captured.")
+    entries = [
+        (
+            token_cache.TokenKey(
+                user, tokens.idp_host, token_cache.TokenType.OAUTH_ACCESS_TOKEN
+            ),
+            tokens.access_token,
+        )
+    ]
+    if tokens.refresh_token:
+        entries.append(
+            (
+                token_cache.TokenKey(
+                    user, tokens.idp_host, token_cache.TokenType.OAUTH_REFRESH_TOKEN
+                ),
+                tokens.refresh_token,
+            )
+        )
+    cache = token_cache.TokenCache.make()
+    for key, token in entries:
+        cache.store(key, token)
+    if any(cache.retrieve(key) != token for key, token in entries):
+        raise SessionNotStoredError("The token cache did not keep the session.")

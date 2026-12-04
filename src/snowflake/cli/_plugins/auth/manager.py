@@ -14,13 +14,20 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import typer
+from snowflake.cli._plugins.auth.connector_adapter import (
+    signs_in_once,
+    store_session_tokens,
+)
 from snowflake.cli._plugins.auth.connector_oauth import (
     AUTHENTICATOR,
     SessionUser,
+    SignedIn,
     connector_reads_refresh_token_flag,
     local_oauth_scope,
     sign_in,
@@ -41,12 +48,18 @@ from snowflake.cli.api.output.types import CollectionResult, MessageResult
 from snowflake.cli.api.sanitizers import sanitize_for_terminal
 from snowflake.cli.api.utils.tty import is_tty_interactive
 
+log = logging.getLogger(__name__)
+
+_SESSION_NOT_SAVED_NOTE = (
+    "Could not save the sign-in session, so the next command opens the browser again."
+)
+
 
 @dataclass(frozen=True)
 class _ConnectionEdits:
     """Connection fields this login sets or clears.
 
-    A passed role is sent on both connects and checked there. An omitted
+    A passed role is sent on every connect and checked there. An omitted
     role sends none, including when this user already has a role stored on
     another connection. A named warehouse, database, or schema is checked
     with the login and then stored.
@@ -107,13 +120,19 @@ class _SessionUserAtAccount:
     The derived name uses the session user Snowflake returned. Connector 4
     uppercases the cache key and connector 5 lowercases it, so a name built
     from that key would differ between them. No role is its own connection.
-    A different role is a different connection. A host can change without
-    this becoming a different connection.
+    A different role is a different connection.
+
+    On connector 4 (``by_host``) the host is part of the key too, and no host
+    is its own value. A saved connection with another host, or with none,
+    is a different connection. On connector 5 a host can change without this
+    becoming a different connection.
     """
 
     account: str
     session_user: str
     role: str | None = None
+    host: str | None = None
+    by_host: bool = False
 
     def derived_name(self) -> str:
         """Account, session user, and the role when this login passed one."""
@@ -129,6 +148,8 @@ class _SessionUserAtAccount:
         if (config.account or "").casefold() != self.account.casefold():
             return False
         if not _same_session_user(config.user, self.session_user):
+            return False
+        if self.by_host and not _same_host(config.host, self.host):
             return False
         return _same_connection_role(config.role, self.role)
 
@@ -158,18 +179,26 @@ class AuthManager:
         The account is the only prompt. Login always signs in, including when
         a session for this account is already cached, so the person can choose
         a different user. One local OAuth connection per account, session
-        user, and connection role. A matching login updates that connection.
-        A different role writes a new one and leaves the others alone. No
-        role is its own connection. A login that omits the role sends no role
-        on either connect. A host flag or an account URL replaces the stored
-        host. A bare account uses a host every local OAuth connection for
-        that account shares, then the host on the connection named for the
-        account. A new connection stores a host shared by this session user's
-        connections for the account, then the account-named host. It stores
-        only the warehouse, database,
-        and schema this login names. A new connection is named from the
-        account, the session user, and the role when one is passed, or from
-        ``connection_name`` when one is passed.
+        user, and connection role, and on connector 4 per host. A matching
+        login updates that connection. A different role, or on connector 4 a
+        different host, writes a new one and leaves the others alone. No role
+        and no host are each their own value. A login that omits the role
+        sends no role. It stores only the warehouse, database, and schema this
+        login names. A new connection is named from the account, the session user, and the
+        role when one is passed, or from ``connection_name`` when one is
+        passed.
+
+        On connector 4 login connects once and stores the sign-in's tokens in
+        the connector's token cache after it writes the connection. Login
+        never guesses the host. It signs in on the host flag or the account
+        URL, or on the public account host when neither is given, and stores
+        exactly that. A connection that stores another host, or none, is a
+        different connection, so login never changes the host of a saved
+        connection. The session user is the token response's login name.
+
+        On connector 5 login connects twice. A matching connection keeps its
+        stored host. A new connection stores a host shared by this session
+        user's connections for the account, then the account-named host.
         """
         # Imported here to avoid a cycle through the CLI app while plugins load.
         from snowflake.cli._app.telemetry import command_info
@@ -187,34 +216,43 @@ class AuthManager:
             clear_database=clear_database,
             clear_schema=clear_schema,
         )
-        saved = _local_oauth_for_account(requested.account)
-        session_role: str | None = None
+        single_sign_in = signs_in_once()
+        if single_sign_in:
+            sign_in_host = requested.host
+        else:
+            sign_in_host = _host_for_discovery(
+                requested, _local_oauth_for_account(requested.account)
+            )
 
         def caching_session(user: str) -> tuple[SignInTarget, str | None]:
-            nonlocal session_role
-            cache_target, session_role = _caching_session(requested, edits.role, user)
-            return cache_target, session_role
+            return _caching_session(requested, edits.role, user)
 
         signed = sign_in(
-            target=SignInTarget(
-                requested.account,
-                _host_for_discovery(requested, saved),
-            ),
+            target=SignInTarget(requested.account, sign_in_host),
             application=command_info(),
             role=edits.role,
             caching_session=caching_session,
             **edits.context_to_check(),
         )
-        # The caching connection stays open so the command's telemetry can
-        # leave on it. Close it here when login does not finish.
+        # The connection stays open so the command's telemetry can leave on
+        # it. Close it here when login does not finish.
         held = False
         try:
             session_user = signed.user
-            signed_in = _SessionUserAtAccount(requested.account, session_user, role)
-            target = SignInTarget(
+            signed_in = _SessionUserAtAccount(
                 requested.account,
-                _host_to_store(requested, signed_in),
+                session_user,
+                role,
+                host=sign_in_host if single_sign_in else None,
+                by_host=single_sign_in,
             )
+            # Connector 4 caches under the host it signed in on, so that is the
+            # host to store. Connector 5 picks the host to store once the
+            # session user is known.
+            stored_host = (
+                sign_in_host if single_sign_in else _host_to_store(requested, signed_in)
+            )
+            target = SignInTarget(requested.account, stored_host)
             choice = _choose_connection_name(
                 signed_in,
                 existing_name=_existing_local_oauth_name(signed_in),
@@ -227,7 +265,7 @@ class AuthManager:
                 edits=edits,
                 source_name=choice.source_name,
                 kept_name_note=choice.kept_name_note,
-                session_role=session_role,
+                store_session=lambda: _store_session(signed, requested.account),
             )
             from snowflake.cli._app.telemetry import hold_login_connection
 
@@ -289,7 +327,7 @@ def _host_for_discovery(
     requested: SignInTarget,
     saved: list[tuple[str, ConnectionConfig]],
 ) -> str | None:
-    """Host for the first connect, before the session user is known.
+    """Host for connector 5's first connect, before the session user is known.
 
     A host flag or an account URL is used. A bare account uses the host when
     every saved local OAuth connection for that account stores that same
@@ -362,9 +400,15 @@ def _save_connection(
     user: str,
     edits: _ConnectionEdits,
     source_name: str | None,
-    session_role: str | None,
+    store_session: Callable[[], str | None],
     kept_name_note: str | None = None,
 ) -> MessageResult:
+    """Write the connection, then ``store_session``, and describe both.
+
+    ``store_session`` runs only after the config file is written, so a login
+    that fails earlier caches nothing. It returns a note when the session
+    could not be saved, and that note follows the success sentence.
+    """
     written = add_connection_to_proper_file(
         name,
         _connection_to_write(
@@ -372,7 +416,6 @@ def _save_connection(
             target,
             user=user,
             edits=edits,
-            session_role=session_role,
         ),
     )
     set_config_value(path=["default_connection_name"], value=name)
@@ -384,7 +427,32 @@ def _save_connection(
     )
     if kept_name_note:
         message = f"{kept_name_note} {message}"
+    session_note = store_session()
+    if session_note:
+        message = f"{message} {session_note}"
     return MessageResult(message)
+
+
+def _store_session(signed: SignedIn, account: str) -> str | None:
+    """Cache the sign-in's tokens. Returns a note when that did not work.
+
+    A failure here never fails login: the connection is already written, and
+    the next command signs in again. Tokens are not logged.
+    """
+    tokens = signed.tokens
+    if tokens is None:
+        return None
+    try:
+        store_session_tokens(signed.user, tokens)
+    except Exception as error:
+        log.debug(
+            "Could not store the sign-in session for account %s: %s: %s",
+            account,
+            type(error).__name__,
+            tokens.redact(str(error)),
+        )
+        return _SESSION_NOT_SAVED_NOTE
+    return None
 
 
 def _explicit_role(role: str | None) -> str | None:
@@ -456,8 +524,11 @@ def _choose_explicit_name(
     if owner is not None and requested_name != existing_name:
         if signed_in.matches(owner):
             return _NameChoice(name=requested_name, source_name=requested_name)
+        differs = "user, account, or role"
+        if signed_in.by_host:
+            differs = "user, account, role, or host"
         raise CliError(
-            f"Connection {requested_name} belongs to a different user, account, or role. "
+            f"Connection {requested_name} belongs to a different {differs}. "
             "Choose a different connection name."
         )
     if existing_name is None or requested_name == existing_name:
@@ -544,6 +615,13 @@ def _same_session_user(stored: str | None, session_user: str) -> bool:
     return SessionUser(stored).shares_cache_key_with(SessionUser(session_user))
 
 
+def _same_host(stored: str | None, given: str | None) -> bool:
+    """Hosts compare case-insensitively. No host is its own value."""
+    stored_host = (stored or "").strip().casefold()
+    given_host = (given or "").strip().casefold()
+    return stored_host == given_host
+
+
 def _same_connection_role(stored: str | None, given: str | None) -> bool:
     """Unquoted roles compare case-insensitively. A quoted role matches only itself.
 
@@ -571,7 +649,6 @@ def _connection_to_write(
     *,
     user: str,
     edits: _ConnectionEdits,
-    session_role: str | None,
 ) -> ConnectionConfig:
     """OAuth fields for this sign-in.
 
@@ -597,7 +674,7 @@ def _connection_to_write(
         if target.host:
             config.host = target.host
     edits.apply(config)
-    config.oauth_scope = local_oauth_scope(session_role)
+    config.oauth_scope = local_oauth_scope(edits.role)
     config.client_store_temporary_credential = True
     if connector_reads_refresh_token_flag():
         config.oauth_enable_refresh_tokens = True

@@ -54,10 +54,10 @@ def register_login(app: SnowTyperFactory) -> None:
                 plain_text(
                     "Pass an account. An account URL or the ",
                     code("--host"),
-                    " flag sets a custom account host. A bare account uses a "
-                    "host every saved local OAuth connection for that account "
-                    "shares, then the host on the connection named for the "
-                    "account, then the public account host.",
+                    " flag sets a custom account host. Without either, login "
+                    "uses the public account host and stores no host. A "
+                    "connection with a different host, or none, is a "
+                    "different connection.",
                 ),
                 plain_text(
                     "A new connection is named from the account, the session "
@@ -108,10 +108,9 @@ def register_login(app: SnowTyperFactory) -> None:
             None,
             "--host",
             help=(
-                "Custom account host. A bare account uses a host every saved "
-                "local OAuth connection for that account shares, then the "
-                "host on the connection named for the account, then the "
-                "public account host."
+                "Custom account host. Omitted uses the host of an account URL, "
+                "or else the public account host. A different host writes a "
+                "different connection."
             ),
             show_default=False,
         ),

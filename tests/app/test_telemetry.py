@@ -16,6 +16,7 @@ import json
 import os
 import re
 import uuid
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -1831,15 +1832,45 @@ class _LoginConnection:
 
 
 def test_successful_auth_login_reports_local_oauth(runner, config_file, monkeypatch):
-    """A finished snow auth login records oauth_local_application on its events."""
-    users = ["JDOE", "JDOE"]
+    """A finished snow auth login records oauth_local_application on its events.
+
+    Login connects once. The sign-in's token response carries sentinel token
+    values, and none of them may appear in any telemetry event.
+    """
+    # Connector 4 modules, so they are imported here and not at the top.
+    from snowflake.connector.auth._oauth_base import AuthByOAuthBase
+    from snowflake.connector.token_cache import TokenCache
+
+    access, refresh = "SENTINEL-ACCESS-TOKEN", "SENTINEL-REFRESH-TOKEN"
     connections: list[_LoginConnection] = []
 
+    def post_token_request(self, connection, fields):
+        body = {"access_token": access, "refresh_token": refresh, "username": "JDOE"}
+        return SimpleNamespace(status=200, data=json.dumps(body).encode())
+
     def connect(**_kwargs):
-        connection = _LoginConnection(users.pop(0))
+        AuthByOAuthBase._post_token_request(  # noqa: SLF001
+            SimpleNamespace(_idp_host="myorg-myacct.snowflakecomputing.com"), None, {}
+        )
+        connection = _LoginConnection("JDOE")
         connections.append(connection)
         return connection
 
+    stored: list[tuple[object, str]] = []
+    cache = SimpleNamespace(
+        store=lambda key, token: stored.append((key, token)),
+        remove=lambda key: None,
+        retrieve=lambda key: next(
+            (
+                token
+                for stored_key, token in stored
+                if stored_key.string_key() == key.string_key()
+            ),
+            None,
+        ),
+    )
+    monkeypatch.setattr(AuthByOAuthBase, "_post_token_request", post_token_request)
+    monkeypatch.setattr(TokenCache, "make", staticmethod(lambda *_a, **_k: cache))
     monkeypatch.setattr("snowflake.connector.connect", connect)
     with config_file(_SILENT_CONFIG) as config:
         with with_feature_flags({FeatureFlag.ENABLE_AUTH_COMMANDS: True}):
@@ -1848,17 +1879,22 @@ def test_successful_auth_login_reports_local_oauth(runner, config_file, monkeypa
             )
 
     assert result.exit_code == 0, result.output
-    assert len(connections) == 2
-    discovery, caching = connections
-    assert discovery._telemetry.try_add_log_to_batch.call_count == 0  # noqa: SLF001
-    messages = _telemetry_messages(caching)
+    assert len(connections) == 1
+    (connection,) = connections
+    messages = _telemetry_messages(connection)
     assert messages
     assert {message["command_auth_type"] for message in messages} == {
         "oauth_local_application"
     }
     assert all(message["command"] == ["auth", "login"] for message in messages)
-    assert discovery.closed
-    assert caching.closed
+    assert connection.closed
+    assert [token for _key, token in stored] == [access, refresh]
+    assert "Could not save the sign-in session" not in result.output
+    everything = json.dumps(messages, default=str)
+    assert access not in everything
+    assert refresh not in everything
+    assert access not in result.output
+    assert refresh not in result.output
 
 
 def test_failed_auth_login_does_not_report_local_oauth(

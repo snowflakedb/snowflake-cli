@@ -427,8 +427,8 @@ _AUTH_TYPE_BY_AUTHENTICATOR = {
 # command so a cached connection can be reused without connecting again.
 _auth_type_by_connection_id: Dict[int, str] = {}
 
-# snow auth login connects outside the CLI context. The caching connection is
-# held here so the command's own events can leave on it, then closed at flush.
+# snow auth login connects outside the CLI context. Its connection is held here
+# so the command's own events can leave on it, then closed at flush.
 _login_connection: Any = None
 _login_auth_type: Optional[str] = None
 
@@ -506,7 +506,7 @@ def bind_connection_auth_type(connection: Any, parameters: Mapping[str, Any]) ->
 
 
 def hold_login_connection(connection: Any, parameters: Mapping[str, Any]) -> None:
-    """Keep ``snow auth login``'s caching connection until telemetry flushes.
+    """Keep ``snow auth login``'s connection until telemetry flushes.
 
     The login command connects outside the CLI context. Holding this connection
     lets the command's own events leave on it. ``release_command_connection``
@@ -571,7 +571,7 @@ def _get_auth_type() -> str:
 
     ``snow auth login`` connects outside the CLI context. Until that sign-in
     succeeds the field stays empty, including when the attempt fails. A
-    success reports the classification of the caching connect.
+    success reports the classification of the login connect.
     """
     try:
         if _is_auth_login_command():

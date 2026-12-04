@@ -15,18 +15,22 @@
 """Local OAuth sign-in on the public connector API.
 
 Connector calls that differ between connector 4 and the Universal Driver live
-in ``connector_adapter``. Both connectors cache a session under the user
-string passed to ``connect()``, and they do it before Snowflake reports the
-session user. Login always connects twice, including when a session is
-already cached. The first connection omits the user, so the browser or paste
-path can choose who is signing in, and does not cache. The second passes the
-session user and caches. A later command reuses that session.
+in ``connector_adapter``.
 
-``host`` on the caching connect is the host login will store, so a later
-command builds the same cache key. The first connect can use a different
-host. ``caching_session`` supplies the host and role for the second connect
-once the session user is known. When it is omitted, both connects use the
-same host and role.
+On connector 4, login connects once, including when a session is already
+cached. The connect passes no user and does not cache, so the browser or paste
+path can choose who is signing in. ``connector_adapter`` captures the token
+response during that connect. The session user is the response's ``username``,
+or ``CURRENT_USER()`` on the same connection when the response has none. The
+caller stores the tokens once it has written the connection.
+
+On connector 5, which cannot cache a userless connect yet, login still
+connects twice. The first connection omits the user and does not cache. The
+second passes the session user and caches. ``caching_session`` supplies the
+host and role for the second connect once the session user is known. When it
+is omitted, both connects use the same host and role. ``host`` on the caching
+connect is the host login will store, so a later command builds the same cache
+key.
 """
 
 from __future__ import annotations
@@ -37,7 +41,12 @@ from typing import Any, NamedTuple
 
 import snowflake.connector
 from packaging.version import Version
-from snowflake.cli._plugins.auth.connector_adapter import session_user_cache_key
+from snowflake.cli._plugins.auth.connector_adapter import (
+    SessionTokens,
+    connect_capturing_session,
+    session_user_cache_key,
+    signs_in_once,
+)
 from snowflake.cli._plugins.auth.sign_in_target import SignInTarget
 from snowflake.cli.api.exceptions import CliConnectionError
 from snowflake.connector.errors import Error as SnowflakeError
@@ -82,15 +91,17 @@ class SessionUser:
 
 
 class SignedIn(NamedTuple):
-    """A finished sign-in whose caching connection is still open.
+    """A finished sign-in whose connection is still open.
 
     The caller closes ``connection``, or hands it to telemetry, which closes
-    it after the command's events are sent.
+    it after the command's events are sent. ``tokens`` is set when the session
+    is not cached yet: the caller stores it after writing the connection.
     """
 
     user: str
     connection: Any
     parameters: dict[str, Any]
+    tokens: SessionTokens | None = None
 
 
 def sign_in(
@@ -105,19 +116,100 @@ def sign_in(
 ) -> SignedIn:
     """Open the connector's browser or paste path and return the session user.
 
-    ``user`` is the user a later ``connect()`` must pass. The first attempt is
-    not cached. A machine with no browser still finishes here: the connector
-    asks for the redirect, and this function does not ask for a user.
+    ``user`` is the user a later ``connect()`` must pass. A machine with no
+    browser still finishes here: the connector asks for the redirect, and this
+    function does not ask for a user.
 
-    ``role`` is the role for the first connect. Each connect sends
-    ``local_oauth_scope`` for the role that connect receives.
-    ``caching_session``, when given, receives the session user and returns
-    the target and role for the connect that caches. A role, warehouse,
-    database, or schema is checked on the login request that names it.
-    Snowflake rejects one that does not exist or that this user cannot use.
+    ``role`` is the role for the connect. Each connect sends
+    ``local_oauth_scope`` for the role that connect receives. A role,
+    warehouse, database, or schema is checked on the login request that names
+    it. Snowflake rejects one that does not exist or that this user cannot use.
 
-    The caching connection stays open. The discovery connection is closed
-    here.
+    Connector 4 connects once and ignores ``caching_session``. The returned
+    ``tokens`` are not cached yet. Connector 5 connects twice, and
+    ``caching_session``, when given, receives the session user and returns the
+    target and role for the connect that caches.
+
+    The returned connection stays open.
+    """
+    if signs_in_once():
+        return _sign_in_once(
+            target,
+            application=application,
+            role=role,
+            warehouse=warehouse,
+            database=database,
+            schema=schema,
+        )
+    return _sign_in_twice(
+        target,
+        application=application,
+        role=role,
+        warehouse=warehouse,
+        database=database,
+        schema=schema,
+        caching_session=caching_session,
+    )
+
+
+def _sign_in_once(
+    target: SignInTarget,
+    *,
+    application: str,
+    role: str | None,
+    warehouse: str | None,
+    database: str | None,
+    schema: str | None,
+) -> SignedIn:
+    """One connect with no user and no caching, then the user from its response.
+
+    The user is the token response's ``username``, which is the login name.
+    Without one, it is ``CURRENT_USER()`` on the same connection.
+    """
+    kwargs = _session_kwargs(
+        target,
+        user=None,
+        application=application,
+        store=False,
+        role=role,
+        warehouse=warehouse,
+        database=database,
+        schema=schema,
+    )
+    log.debug("Signing in to account %s (single connect)", target.account)
+    try:
+        connection, tokens = connect_capturing_session(kwargs)
+    except CliConnectionError:
+        raise
+    except KeyboardInterrupt as error:
+        raise _sign_in_cancelled(target) from error
+    except SnowflakeError as error:
+        raise _sign_in_failed(target, error) from error
+    try:
+        user = tokens.username or _read_session_user(target, connection)
+        return SignedIn(user.strip(), connection, kwargs, tokens)
+    except KeyboardInterrupt as error:
+        # Ctrl+C while asking for CURRENT_USER() is still a cancelled sign-in.
+        _close_quietly(connection)
+        raise _sign_in_cancelled(target) from error
+    except Exception:
+        _close_quietly(connection)
+        raise
+
+
+def _sign_in_twice(
+    target: SignInTarget,
+    *,
+    application: str,
+    role: str | None,
+    warehouse: str | None,
+    database: str | None,
+    schema: str | None,
+    caching_session: Callable[[str], tuple[SignInTarget, str | None]] | None,
+) -> SignedIn:
+    """Connector 5: discover the user without caching, then connect and cache.
+
+    The first attempt is not cached. The discovery connection is closed here.
     """
     discovered = SessionUser(
         _open_session(
@@ -207,11 +299,22 @@ def _connect_or_raise(target: SignInTarget, kwargs: dict[str, Any]):
     except CliConnectionError:
         raise
     except SnowflakeError as error:
-        log.debug("Sign-in failed for account %s", target.account, exc_info=error)
-        detail = str(error).strip().rstrip(".")
-        raise CliConnectionError(
-            f"Sign-in failed: {detail}. Check the account and try again."
-        ) from error
+        raise _sign_in_failed(target, error) from error
+
+
+def _sign_in_cancelled(target: SignInTarget) -> CliConnectionError:
+    log.debug("Sign-in cancelled for account %s", target.account)
+    return CliConnectionError(
+        "Sign-in failed: Sign-in was cancelled. Check the account and try again."
+    )
+
+
+def _sign_in_failed(target: SignInTarget, error: SnowflakeError) -> CliConnectionError:
+    log.debug("Sign-in failed for account %s", target.account, exc_info=error)
+    detail = str(error).strip().rstrip(".")
+    return CliConnectionError(
+        f"Sign-in failed: {detail}. Check the account and try again."
+    )
 
 
 def _close_quietly(connection: Any) -> None:
@@ -257,11 +360,7 @@ def _read_session_user(target: SignInTarget, connection: Any) -> str:
     except CliConnectionError:
         raise
     except SnowflakeError as error:
-        log.debug("Sign-in failed for account %s", target.account, exc_info=error)
-        detail = str(error).strip().rstrip(".")
-        raise CliConnectionError(
-            f"Sign-in failed: {detail}. Check the account and try again."
-        ) from error
+        raise _sign_in_failed(target, error) from error
 
 
 def _open_session(
