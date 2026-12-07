@@ -3549,6 +3549,8 @@
   | command.                                                                     |
   +------------------------------------------------------------------------------+
   +- Usage notes ----------------------------------------------------------------+
+  | This command is not supported on Windows.                                    |
+  |                                                                              |
   | Login changes the default connection. The next command uses the Snowflake    |
   | OAuth connection this command writes.                                        |
   |                                                                              |

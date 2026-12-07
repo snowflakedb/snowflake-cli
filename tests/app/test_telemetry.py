@@ -1837,6 +1837,9 @@ def test_successful_auth_login_reports_local_oauth(runner, config_file, monkeypa
     Login connects once. The sign-in's token response carries sentinel token
     values, and none of them may appear in any telemetry event.
     """
+    monkeypatch.setattr(
+        "snowflake.cli._plugins.auth.connector_adapter.IS_WINDOWS", False
+    )
     # Connector 4 modules, so they are imported here and not at the top.
     from snowflake.connector.auth._oauth_base import AuthByOAuthBase
     from snowflake.connector.token_cache import TokenCache
@@ -1901,6 +1904,9 @@ def test_failed_auth_login_does_not_report_local_oauth(
     runner, config_file, monkeypatch
 ):
     """A rejected snow auth login does not record oauth_local_application."""
+    monkeypatch.setattr(
+        "snowflake.cli._plugins.auth.connector_adapter.IS_WINDOWS", False
+    )
     from snowflake.cli._app.telemetry import CLITelemetryClient
     from snowflake.connector.errors import Error as SnowflakeError
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import Optional
 
 import typer
+from snowflake.cli._plugins.auth import connector_adapter
 from snowflake.cli._plugins.auth.manager import AuthManager
 from snowflake.cli.api.commands.command_docs import (
     CommandDocs,
@@ -27,6 +28,7 @@ from snowflake.cli.api.commands.command_docs import (
 )
 from snowflake.cli.api.commands.overrideable_parameter import OverrideableOption
 from snowflake.cli.api.commands.snow_typer import SnowTyperFactory
+from snowflake.cli.api.exceptions import CliError
 from snowflake.cli.api.output.types import CommandResult
 
 
@@ -47,6 +49,7 @@ def register_login(app: SnowTyperFactory) -> None:
                 ),
             ),
             usage_notes=(
+                plain_text("This command is not supported on Windows."),
                 plain_text(
                     "Login changes the default connection. The next command uses "
                     "the Snowflake OAuth connection this command writes."
@@ -170,6 +173,8 @@ def register_login(app: SnowTyperFactory) -> None:
         **options,
     ) -> CommandResult:
         """Signs in with Snowflake OAuth for local applications and changes the default connection."""
+        if connector_adapter.login_unsupported_on_this_platform():
+            raise CliError("snow auth login is not supported on Windows.")
         if account is None:
             account = typer.prompt("Enter account")
         return AuthManager().login(

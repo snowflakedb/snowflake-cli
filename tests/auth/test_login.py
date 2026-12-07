@@ -150,6 +150,14 @@ def _patch_token_cache(monkeypatch) -> _TokenCacheRecorder:
 
 
 @pytest.fixture(autouse=True)
+def not_on_windows(monkeypatch) -> None:
+    """Login is blocked on Windows with connector 4. Tests opt in to that."""
+    monkeypatch.setattr(
+        "snowflake.cli._plugins.auth.connector_adapter.IS_WINDOWS", False
+    )
+
+
+@pytest.fixture(autouse=True)
 def token_cache(monkeypatch) -> _TokenCacheRecorder:
     """Every test logs in against a recording cache, never the real keychain."""
     return _patch_token_cache(monkeypatch)
@@ -2959,3 +2967,148 @@ def test_a_username_with_ansi_escapes_is_not_printed_raw(
     assert result.exit_code == 0, result.output
     assert "\x1b" not in result.output
     assert written["connections"][f"myorg-myacct-{username}"]["user"] == username
+
+
+_NOT_SUPPORTED_ON_WINDOWS = "not supported on Windows"
+
+
+def _set_platform_and_connector(monkeypatch, *, windows: bool, connector: str) -> None:
+    monkeypatch.setattr(
+        "snowflake.cli._plugins.auth.connector_adapter.IS_WINDOWS", windows
+    )
+    _connector_version(monkeypatch, connector)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["auth", "login", "myorg-myacct"], ["auth", "login"]],
+    ids=["with-account", "without-account"],
+)
+@pytest.mark.parametrize("silent", [[], ["--silent"]], ids=["default", "silent"])
+def test_login_is_blocked_on_windows_with_connector_4(
+    runner, config_file, monkeypatch, token_cache, args, silent
+):
+    """AC-1, AC-3, AC-8: exit 1, a static message, nothing prompted, opened or written."""
+    _set_platform_and_connector(monkeypatch, windows=True, connector="4.8.1")
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda *a, **k: opened.append("open"))
+    monkeypatch.setattr(
+        webbrowser, "open_new", lambda *a, **k: opened.append("open_new")
+    )
+    with config_file(_OTHER_CONNECTION) as path:
+        before = path.read_text()
+        with _enable_auth():
+            result = runner.invoke_with_config_file(str(path), [*args, *silent])
+        after = path.read_text()
+
+    assert result.exit_code == 1, result.output
+    message = _panel_text(result.output)
+    assert _NOT_SUPPORTED_ON_WINDOWS in message
+    for leaked in ("connector", "4.x", "backport", "WSL", "authenticator"):
+        assert leaked.lower() not in message.lower()
+    assert "Enter account" not in result.output
+    assert calls == []
+    assert opened == []
+    assert token_cache.stored == []
+    assert token_cache.removed == []
+    assert after == before
+
+
+def test_login_is_not_blocked_on_windows_with_connector_5(
+    runner, config_file, monkeypatch
+):
+    """AC-5."""
+    _set_platform_and_connector(monkeypatch, windows=True, connector="5.1.0")
+    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+
+    assert result.exit_code == 0, result.output
+    assert _NOT_SUPPORTED_ON_WINDOWS not in _panel_text(result.output)
+    assert calls
+
+
+@pytest.mark.parametrize("connector", ["4.8.1", "5.1.0"])
+def test_login_is_not_blocked_off_windows(runner, config_file, monkeypatch, connector):
+    """AC-4: other platforms behave as before, including the account prompt."""
+    _set_platform_and_connector(monkeypatch, windows=False, connector=connector)
+    users = ["JDOE"] if connector.startswith("4") else ["JDOE", "JDOE"]
+    _patch_sign_in(monkeypatch, users)
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login"], input="myorg-myacct\n"
+            )
+
+    assert result.exit_code == 0, result.output
+    assert "Enter account" in result.output
+    assert _NOT_SUPPORTED_ON_WINDOWS not in _panel_text(result.output)
+
+
+def test_auth_list_is_not_blocked_on_windows(runner, config_file, monkeypatch):
+    """AC-6."""
+    _set_platform_and_connector(monkeypatch, windows=True, connector="4.8.1")
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(str(path), ["auth", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert _NOT_SUPPORTED_ON_WINDOWS not in _panel_text(result.output)
+
+
+@pytest.mark.parametrize(
+    ("windows", "connector", "expected"),
+    [
+        (True, "4.8.1", True),
+        (True, "5.1.0", False),
+        (False, "4.8.1", False),
+        (False, "5.1.0", False),
+    ],
+)
+def test_one_adapter_predicate_decides_the_block(
+    monkeypatch, windows, connector, expected
+):
+    """AC-7."""
+    _set_platform_and_connector(monkeypatch, windows=windows, connector=connector)
+
+    assert connector_adapter.login_unsupported_on_this_platform() is expected
+
+
+def test_the_login_command_asks_the_adapter_predicate(runner, config_file, monkeypatch):
+    """AC-7: the command holds no platform condition of its own."""
+    monkeypatch.setattr(
+        connector_adapter, "login_unsupported_on_this_platform", lambda: True
+    )
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+
+    assert result.exit_code == 1, result.output
+    assert _NOT_SUPPORTED_ON_WINDOWS in _panel_text(result.output)
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("windows", "connector"),
+    [(True, "4.8.1"), (False, "4.8.1"), (True, "5.1.0")],
+)
+def test_login_help_says_it_is_not_supported_on_windows_everywhere(
+    runner, monkeypatch, windows, connector
+):
+    """AC-2, AC-3: a static sentence on every platform and connector, with no reason."""
+    _set_platform_and_connector(monkeypatch, windows=windows, connector=connector)
+    with _enable_auth():
+        result = runner.invoke(["auth", "login", "--help"])
+
+    assert result.exit_code == 0, result.output
+    flat = _panel_text(result.output)
+    assert _NOT_SUPPORTED_ON_WINDOWS in flat
+    for leaked in ("connector", "4.x", "backport", "WSL"):
+        assert leaked.lower() not in flat.lower()

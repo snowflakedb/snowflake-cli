@@ -35,8 +35,18 @@ from typing import Any
 
 import snowflake.connector
 from snowflake.cli.api.connector_errors import IS_V5_DRIVER
+from snowflake.cli.api.constants import IS_WINDOWS
 
 log = logging.getLogger(__name__)
+
+
+def login_unsupported_on_this_platform() -> bool:
+    """Whether ``snow auth login`` is blocked here.
+
+    It is blocked on Windows with connector 4. A move to connector 5 deletes
+    this function and its caller.
+    """
+    return IS_WINDOWS and not IS_V5_DRIVER
 
 
 def session_user_cache_key(name: str) -> str:
