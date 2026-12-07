@@ -7090,7 +7090,10 @@ class TestOpenCommand:
             _write_snowflake_app_yml(tmp_path)
             result = runner.invoke(["app", "open"])
             assert result.exit_code == 0, result.output
-            assert result.output.strip() == "https://my-app.snowflakecomputing.app"
+            assert (
+                result.output.splitlines()[-1]
+                == "https://my-app.snowflakecomputing.app"
+            )
             mock_launch.assert_called_once_with("https://my-app.snowflakecomputing.app")
 
     @patch("snowflake.cli._plugins.apps.commands.typer.launch")
@@ -7122,7 +7125,10 @@ class TestOpenCommand:
             _write_snowflake_app_yml(tmp_path)
             result = runner.invoke(["app", "open", "--print-only"])
             assert result.exit_code == 0, result.output
-            assert result.output.strip() == "https://my-app.snowflakecomputing.app"
+            assert (
+                result.output.splitlines()[-1]
+                == "https://my-app.snowflakecomputing.app"
+            )
             mock_launch.assert_not_called()
 
     @patch("snowflake.cli._plugins.apps.commands.SnowflakeAppManager")
@@ -7594,7 +7600,10 @@ class TestOpenCommand:
             _write_snowflake_app_yml(tmp_path)
             result = runner.invoke(["app", "open", "--watch"])
             assert result.exit_code == 0, result.output
-            assert result.output.strip() == "https://my-app.snowflakecomputing.app"
+            assert (
+                result.output.splitlines()[-1]
+                == "https://my-app.snowflakecomputing.app"
+            )
             mock_launch.assert_called_once_with("https://my-app.snowflakecomputing.app")
             mock_poll.assert_not_called()
 
@@ -7679,7 +7688,10 @@ class TestOpenCommand:
             _write_snowflake_app_yml(tmp_path)
             result = runner.invoke(["app", "open", "--watch", "--print-only"])
             assert result.exit_code == 0, result.output
-            assert result.output.strip() == "https://my-app.snowflakecomputing.app"
+            assert (
+                result.output.splitlines()[-1]
+                == "https://my-app.snowflakecomputing.app"
+            )
             mock_launch.assert_not_called()
 
     @patch("snowflake.cli._plugins.apps.manager.time.sleep")

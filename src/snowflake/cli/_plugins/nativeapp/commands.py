@@ -359,7 +359,21 @@ def _reject_snowflake_app_options(command: str, **options: object) -> None:
                 code("events"),
                 ", and ",
                 code("teardown"),
-                " select the correct flow automatically based on the entity type in the project file.",
+                " select the correct flow automatically based on the project files.",
+            ),
+            plain_text(
+                "Current Snowflake App Runtime projects use an ",
+                code("app.yml"),
+                " with ",
+                code("version: 2"),
+                ". The ",
+                code("snowflake-app"),
+                " entity layout in ",
+                code("snowflake.yml"),
+                " is deprecated and will stop being supported in an upcoming "
+                "version of ",
+                ref("sf-cli"),
+                ".",
             ),
         ),
         examples=(
