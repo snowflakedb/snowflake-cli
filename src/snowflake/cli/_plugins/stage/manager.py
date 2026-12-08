@@ -34,6 +34,7 @@ from typing import Dict, Generator, List, Optional, Union
 
 from click import UsageError
 from snowflake.cli._plugins.snowpark.package_utils import parse_requirements
+from snowflake.cli.api.cli_global_context import get_cli_context
 from snowflake.cli.api.commands.common import (
     OnErrorType,
     Variable,
@@ -938,79 +939,89 @@ class StageManager(SqlExecutionMixin):
         variables: Optional[List[str]] = None,
         requires_temporary_stage: bool = False,
     ):
-        if requires_temporary_stage:
-            (
-                stage_path_parts,
-                original_path_parts,
-            ) = self._create_temporary_copy_of_stage(stage_path_str)
-            stage_path = StagePath.from_stage_str(
-                stage_path_parts.get_standard_stage_path()
-            )
-        else:
-            stage_path_parts = self.stage_path_parts_from_str(stage_path_str)
-            stage_path = self.build_path(stage_path_str)
+        metrics = get_cli_context().metrics
 
-        all_files_list = self._get_files_list_from_stage(stage_path.root_path())
-        if not all_files_list:
-            raise CliError(f"No files found on stage '{stage_path}'")
+        with metrics.span("cmd.stage.execute.resolve"):
+            if requires_temporary_stage:
+                with metrics.span("cmd.stage.execute.resolve.temp_stage"):
+                    (
+                        stage_path_parts,
+                        original_path_parts,
+                    ) = self._create_temporary_copy_of_stage(stage_path_str)
+                    stage_path = StagePath.from_stage_str(
+                        stage_path_parts.get_standard_stage_path()
+                    )
+            else:
+                stage_path_parts = self.stage_path_parts_from_str(stage_path_str)
+                stage_path = self.build_path(stage_path_str)
 
-        all_files_with_stage_name_prefix = [
-            stage_path_parts.get_directory(file) for file in all_files_list
-        ]
+            with metrics.span("cmd.stage.execute.resolve.list"):
+                all_files_list = self._get_files_list_from_stage(stage_path.root_path())
+                if not all_files_list:
+                    raise CliError(f"No files found on stage '{stage_path}'")
 
-        # filter files from stage if match stage_path pattern
-        filtered_file_list = self._filter_files_list(
-            stage_path_parts, all_files_with_stage_name_prefix
-        )
+                all_files_with_stage_name_prefix = [
+                    stage_path_parts.get_directory(file) for file in all_files_list
+                ]
 
-        if not filtered_file_list:
-            raise CliError(f"No files matched pattern '{stage_path}'")
+                # filter files from stage if match stage_path pattern
+                filtered_file_list = self._filter_files_list(
+                    stage_path_parts, all_files_with_stage_name_prefix
+                )
 
-        # sort filtered files in alphabetical order with directories at the end
-        sorted_file_path_list = sorted(
-            filtered_file_list, key=lambda f: (path.dirname(f), path.basename(f))
-        )
+                if not filtered_file_list:
+                    raise CliError(f"No files matched pattern '{stage_path}'")
 
-        from snowflake.cli.api.config_ng import get_merged_variables
+                # sort filtered files in alphabetical order with directories at the end
+                sorted_file_path_list = sorted(
+                    filtered_file_list,
+                    key=lambda f: (path.dirname(f), path.basename(f)),
+                )
 
-        # Get merged variables from SnowSQL config and CLI -D parameters
-        merged_vars_dict = get_merged_variables(variables)
-        # Convert dict back to List[Variable] for compatibility with existing methods
-        parsed_variables = [Variable(k, v) for k, v in merged_vars_dict.items()]
-        sql_variables = self.parse_execute_variables(parsed_variables)
-        python_variables = self._parse_python_variables(parsed_variables)
+        with metrics.span("cmd.stage.execute.validate"):
+            from snowflake.cli.api.config_ng import get_merged_variables
+
+            # Get merged variables from SnowSQL config and CLI -D parameters
+            merged_vars_dict = get_merged_variables(variables)
+            # Convert dict back to List[Variable] for compatibility with existing methods
+            parsed_variables = [Variable(k, v) for k, v in merged_vars_dict.items()]
+            sql_variables = self.parse_execute_variables(parsed_variables)
+            python_variables = self._parse_python_variables(parsed_variables)
+
         results = []
 
         if any(file.endswith(".py") for file in sorted_file_path_list):
-            self._python_exe_procedure = self._bootstrap_snowpark_execution_environment(
-                stage_path
-            )
-
-        for file_path in sorted_file_path_list:
-            file_stage_path = stage_path_parts.add_stage_prefix(file_path)
-
-            # For better reporting push down the information about original
-            # path if execution happens from temporary stage
-            if requires_temporary_stage:
-                original_path = original_path_parts.add_stage_prefix(file_path)
-            else:
-                original_path = file_stage_path
-
-            if file_path.endswith(".py"):
-                result = self._execute_python(
-                    file_stage_path=file_stage_path,
-                    on_error=on_error,
-                    variables=python_variables,
-                    original_file=original_path,
+            with metrics.span("cmd.stage.execute.provision"):
+                self._python_exe_procedure = (
+                    self._bootstrap_snowpark_execution_environment(stage_path)
                 )
-            else:
-                result = self._call_execute_immediate(
-                    file_stage_path=file_stage_path,
-                    variables=sql_variables,
-                    on_error=on_error,
-                    original_file=original_path,
-                )
-            results.append(result)
+
+        with metrics.span("cmd.stage.execute.process"):
+            for file_path in sorted_file_path_list:
+                file_stage_path = stage_path_parts.add_stage_prefix(file_path)
+
+                # For better reporting push down the information about original
+                # path if execution happens from temporary stage
+                if requires_temporary_stage:
+                    original_path = original_path_parts.add_stage_prefix(file_path)
+                else:
+                    original_path = file_stage_path
+
+                if file_path.endswith(".py"):
+                    result = self._execute_python(
+                        file_stage_path=file_stage_path,
+                        on_error=on_error,
+                        variables=python_variables,
+                        original_file=original_path,
+                    )
+                else:
+                    result = self._call_execute_immediate(
+                        file_stage_path=file_stage_path,
+                        variables=sql_variables,
+                        on_error=on_error,
+                        original_file=original_path,
+                    )
+                results.append(result)
 
         return results
 
