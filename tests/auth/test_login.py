@@ -3112,3 +3112,243 @@ def test_login_help_says_it_is_not_supported_on_windows_everywhere(
     assert _NOT_SUPPORTED_ON_WINDOWS in flat
     for leaked in ("connector", "4.x", "backport", "WSL"):
         assert leaked.lower() not in flat.lower()
+
+
+_DEFAULT_IS_OTHER = dedent(
+    """\
+    default_connection_name = "keypair"
+
+    [connections.keypair]
+    account = "other-acct"
+    user = "JDOE"
+    authenticator = "SNOWFLAKE_JWT"
+    """
+)
+
+_NOT_CHANGED = "The default connection was not changed."
+
+
+def test_no_default_writes_a_new_connection_and_leaves_the_default(
+    runner, config_file, monkeypatch
+):
+    _connector_version(monkeypatch, "4.8.1")
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    with config_file(_DEFAULT_IS_OTHER) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", "--no-default"]
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert "Wrote connection myorg-myacct-JDOE to" in result.output
+    assert _NOT_CHANGED in result.output
+    assert "changed the default connection" not in result.output
+    assert written["default_connection_name"] == "keypair"
+    assert written["connections"]["myorg-myacct-JDOE"]["user"] == "JDOE"
+    assert len(calls.cache.stored) > 0
+
+
+def test_no_default_does_not_set_a_default_when_none_was_set(
+    runner, config_file, monkeypatch
+):
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct", "--no-default"]
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert "myorg-myacct-JDOE" in written["connections"]
+    assert "default_connection_name" not in written
+    assert _NOT_CHANGED in result.output
+    assert len(calls.cache.stored) > 0
+
+
+def test_no_default_updates_an_existing_connection_and_leaves_the_default(
+    runner, config_file, monkeypatch
+):
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    config = _RENAME_CONNECTION.replace(
+        'default_connection_name = "work"', 'default_connection_name = "keypair"'
+    )
+    with config_file(config) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path),
+                [
+                    "auth",
+                    "login",
+                    "myorg-myacct",
+                    "--role",
+                    "SYSADMIN",
+                    "--database",
+                    "OTHER_DB",
+                    "--no-default",
+                ],
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert _NOT_CHANGED in result.output
+    assert set(written["connections"]) == {"work", "keypair"}
+    assert written["connections"]["work"]["database"] == "OTHER_DB"
+    assert written["default_connection_name"] == "keypair"
+    assert len(calls.cache.stored) > 0
+
+
+def test_no_default_works_with_a_connection_name(runner, config_file, monkeypatch):
+    calls = _patch_sign_in(monkeypatch, ["JDOE"])
+    with config_file(_DEFAULT_IS_OTHER) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path),
+                [
+                    "auth",
+                    "login",
+                    "myorg-myacct",
+                    "--connection-name",
+                    "personal",
+                    "--no-default",
+                ],
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert "Wrote connection personal to" in result.output
+    assert _NOT_CHANGED in result.output
+    assert "personal" in written["connections"]
+    assert written["default_connection_name"] == "keypair"
+    assert len(calls.cache.stored) > 0
+
+
+def test_no_default_leaves_another_default_alone_after_a_rename(
+    runner, config_file, monkeypatch
+):
+    _patch_sign_in(monkeypatch, ["JDOE"])
+    _tty(monkeypatch, True)
+    config = _RENAME_CONNECTION.replace(
+        'default_connection_name = "work"', 'default_connection_name = "keypair"'
+    )
+    with config_file(config) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path),
+                [
+                    "auth",
+                    "login",
+                    "myorg-myacct",
+                    "--role",
+                    "SYSADMIN",
+                    "--connection-name",
+                    "personal",
+                    "--no-default",
+                ],
+                input="y\n",
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert "personal" in written["connections"]
+    assert "work" not in written["connections"]
+    assert written["default_connection_name"] == "keypair"
+    assert "You passed --no-default, but work" not in result.output
+
+
+def test_no_default_follows_a_confirmed_rename_of_the_default(
+    runner, config_file, monkeypatch, caplog
+):
+    caplog.set_level("INFO", logger="snowflake.cli._plugins.auth.manager")
+    _patch_sign_in(monkeypatch, ["JDOE"])
+    _tty(monkeypatch, True)
+    with config_file(_RENAME_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path),
+                [
+                    "auth",
+                    "login",
+                    "myorg-myacct",
+                    "--role",
+                    "SYSADMIN",
+                    "--connection-name",
+                    "personal",
+                    "--no-default",
+                ],
+                input="y\n",
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())
+    assert (
+        "Rename connection work to personal? You passed --no-default, but work "
+        "is the default connection. If you rename it, the default becomes personal."
+    ) in flat
+    assert "and updated the default connection accordingly." in flat
+    assert _NOT_CHANGED not in flat
+    assert (
+        "--no-default was passed, but connection work was renamed to personal"
+        in caplog.text
+    )
+    assert set(written["connections"]) == {"personal", "keypair"}
+    assert written["default_connection_name"] == "personal"
+
+
+def test_no_default_keeps_the_default_when_the_rename_is_declined(
+    runner, config_file, monkeypatch
+):
+    _patch_sign_in(monkeypatch, ["JDOE"])
+    _tty(monkeypatch, True)
+    with config_file(_RENAME_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path),
+                [
+                    "auth",
+                    "login",
+                    "myorg-myacct",
+                    "--role",
+                    "SYSADMIN",
+                    "--connection-name",
+                    "personal",
+                    "--no-default",
+                ],
+                input="n\n",
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert set(written["connections"]) == {"work", "keypair"}
+    assert written["default_connection_name"] == "work"
+    assert _NOT_CHANGED in result.output
+
+
+def test_login_without_no_default_still_changes_the_default(
+    runner, config_file, monkeypatch
+):
+    _patch_sign_in(monkeypatch, ["JDOE"])
+    with config_file(_DEFAULT_IS_OTHER) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+        written = tomlkit.parse(path.read_text())
+
+    assert result.exit_code == 0, result.output
+    assert "changed the default connection to myorg-myacct-JDOE" in result.output
+    assert _NOT_CHANGED not in result.output
+    assert written["default_connection_name"] == "myorg-myacct-JDOE"
+
+
+def test_login_help_describes_no_default(runner):
+    with _enable_auth():
+        result = runner.invoke(["auth", "login", "--help"])
+
+    assert result.exit_code == 0, result.output
+    flat = _panel_text(result.output)
+    assert "--no-default" in result.output
+    assert "Leave the default connection unchanged." in flat
+    assert "to leave the default connection unchanged." in flat

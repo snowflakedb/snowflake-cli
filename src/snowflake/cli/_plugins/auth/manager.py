@@ -173,8 +173,13 @@ class AuthManager:
         clear_database: bool = False,
         clear_schema: bool = False,
         connection_name: str | None = None,
+        set_default: bool = True,
     ) -> MessageResult:
-        """Sign in and make that Snowflake OAuth connection the default.
+        """Sign in and, unless ``set_default`` is False, make that connection the default.
+
+        ``set_default=False`` leaves ``default_connection_name`` as it was,
+        unless the person confirms renaming the connection that is the
+        default. The prompt and the success message say the default follows.
 
         The account is the only prompt. Login always signs in, including when
         a session for this account is already cached, so the person can choose
@@ -257,6 +262,7 @@ class AuthManager:
                 signed_in,
                 existing_name=_existing_local_oauth_name(signed_in),
                 requested_name=requested_name,
+                set_default=set_default,
             )
             result = _save_connection(
                 choice.name,
@@ -266,6 +272,7 @@ class AuthManager:
                 source_name=choice.source_name,
                 kept_name_note=choice.kept_name_note,
                 store_session=lambda: _store_session(signed, requested.account),
+                set_default=set_default,
             )
             from snowflake.cli._app.telemetry import hold_login_connection
 
@@ -402,6 +409,7 @@ def _save_connection(
     source_name: str | None,
     store_session: Callable[[], str | None],
     kept_name_note: str | None = None,
+    set_default: bool = True,
 ) -> MessageResult:
     """Write the connection, then ``store_session``, and describe both.
 
@@ -418,13 +426,38 @@ def _save_connection(
             edits=edits,
         ),
     )
-    set_config_value(path=["default_connection_name"], value=name)
-    if source_name is not None and source_name != name:
-        remove_connection_from_proper_file(source_name)
-    message = (
-        f"Wrote connection {name} to {written} "
-        f"and changed the default connection to {name}."
+    renamed = source_name is not None and source_name != name
+    default_follows_rename = (
+        not set_default and renamed and get_default_connection_name() == source_name
     )
+    if default_follows_rename:
+        log.info(
+            "--no-default was passed, but connection %s was renamed to %s "
+            "and it was the default connection, so the default is now %s.",
+            source_name,
+            name,
+            name,
+        )
+        set_default = True
+    if set_default:
+        set_config_value(path=["default_connection_name"], value=name)
+    if renamed:
+        remove_connection_from_proper_file(source_name)
+    if default_follows_rename:
+        message = (
+            f"Wrote connection {name} to {written} "
+            "and updated the default connection accordingly."
+        )
+    elif set_default:
+        message = (
+            f"Wrote connection {name} to {written} "
+            f"and changed the default connection to {name}."
+        )
+    else:
+        message = (
+            f"Wrote connection {name} to {written}. "
+            "The default connection was not changed."
+        )
     if kept_name_note:
         message = f"{kept_name_note} {message}"
     session_note = store_session()
@@ -490,6 +523,7 @@ def _choose_connection_name(
     *,
     existing_name: str | None,
     requested_name: str | None,
+    set_default: bool,
 ) -> _NameChoice:
     """The connection name this login writes.
 
@@ -501,6 +535,7 @@ def _choose_connection_name(
             signed_in,
             existing_name=existing_name,
             requested_name=requested_name,
+            set_default=set_default,
         )
     if existing_name is not None:
         return _NameChoice(name=existing_name, source_name=existing_name)
@@ -519,6 +554,7 @@ def _choose_explicit_name(
     *,
     existing_name: str | None,
     requested_name: str,
+    set_default: bool,
 ) -> _NameChoice:
     owner = get_all_connections().get(requested_name)
     if owner is not None and requested_name != existing_name:
@@ -534,10 +570,12 @@ def _choose_explicit_name(
     if existing_name is None or requested_name == existing_name:
         source = existing_name if requested_name == existing_name else None
         return _NameChoice(name=requested_name, source_name=source)
-    return _rename_or_keep(existing_name, requested_name)
+    return _rename_or_keep(existing_name, requested_name, set_default=set_default)
 
 
-def _rename_or_keep(existing_name: str, requested_name: str) -> _NameChoice:
+def _rename_or_keep(
+    existing_name: str, requested_name: str, *, set_default: bool
+) -> _NameChoice:
     """Ask before a rename. With no terminal, keep the original name."""
     if not is_tty_interactive():
         return _NameChoice(
@@ -548,10 +586,13 @@ def _rename_or_keep(existing_name: str, requested_name: str) -> _NameChoice:
                 f"A terminal is required to rename it to {requested_name}."
             ),
         )
-    if typer.confirm(
-        f"Rename connection {existing_name} to {requested_name}?",
-        default=False,
-    ):
+    prompt = f"Rename connection {existing_name} to {requested_name}?"
+    if not set_default and get_default_connection_name() == existing_name:
+        prompt += (
+            f" You passed --no-default, but {existing_name} is the default "
+            f"connection. If you rename it, the default becomes {requested_name}."
+        )
+    if typer.confirm(prompt, default=False):
         return _NameChoice(name=requested_name, source_name=existing_name)
     return _NameChoice(name=existing_name, source_name=existing_name)
 

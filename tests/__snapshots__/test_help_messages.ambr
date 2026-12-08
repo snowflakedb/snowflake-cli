@@ -3516,7 +3516,7 @@
    Usage: root auth login [OPTIONS] [ACCOUNT] [global options]                    
                                                                                   
    Signs in with Snowflake OAuth for local applications and changes the default   
-   connection.                                                                    
+   connection unless --no-default is passed.                                      
                                                                                   
   +- Arguments ------------------------------------------------------------------+
   |   account      [ACCOUNT]  Account to sign in to. A URL sets the account      |
@@ -3543,6 +3543,7 @@
   | --clear-warehouse                Remove the stored connection warehouse.     |
   | --clear-database                 Remove the stored connection database.      |
   | --clear-schema                   Remove the stored connection schema.        |
+  | --no-default                     Leave the default connection unchanged.     |
   | --help             -h            Show this message and exit.                 |
   +------------------------------------------------------------------------------+
   +- Global options -------------------------------------------------------------+
@@ -3557,6 +3558,8 @@
   |                                                                              |
   | Login changes the default connection. The next command uses the Snowflake    |
   | OAuth connection this command writes.                                        |
+  |                                                                              |
+  | Pass --no-default to leave the default connection unchanged.                 |
   |                                                                              |
   | Pass an account. An account URL or the --host flag sets a custom account     |
   | host. Without either, login uses the public account host and stores no host. |
@@ -3575,6 +3578,11 @@
   | Output: Wrote connection myorg-myaccount-JDOE to                             |
   | <user-home>/.snowflake/config.toml and changed the default connection to     |
   | myorg-myaccount-JDOE.                                                        |
+  |                                                                              |
+  | Sign in and keep the default connection unchanged:                           |
+  | snow auth login myorg-myaccount --no-default                                 |
+  | Output: Wrote connection myorg-myaccount-JDOE to                             |
+  | <user-home>/.snowflake/config.toml. The default connection was not changed.  |
   +------------------------------------------------------------------------------+
   +- Related topics -------------------------------------------------------------+
   | • Snowflake OAuth for local applications                                     |

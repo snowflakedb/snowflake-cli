@@ -55,6 +55,11 @@ def register_login(app: SnowTyperFactory) -> None:
                     "the Snowflake OAuth connection this command writes."
                 ),
                 plain_text(
+                    "Pass ",
+                    code("--no-default"),
+                    " to leave the default connection unchanged.",
+                ),
+                plain_text(
                     "Pass an account. An account URL or the ",
                     code("--host"),
                     " flag sets a custom account host. Without either, login "
@@ -85,6 +90,17 @@ def register_login(app: SnowTyperFactory) -> None:
                         "Wrote connection myorg-myaccount-JDOE to "
                         "<user-home>/.snowflake/config.toml and changed the "
                         "default connection to myorg-myaccount-JDOE."
+                    ),
+                ),
+                Example(
+                    description=plain_text(
+                        "Sign in and keep the default connection unchanged:"
+                    ),
+                    command="snow auth login myorg-myaccount --no-default",
+                    output=(
+                        "Wrote connection myorg-myaccount-JDOE to "
+                        "<user-home>/.snowflake/config.toml. The default "
+                        "connection was not changed."
                     ),
                 ),
             ),
@@ -170,9 +186,15 @@ def register_login(app: SnowTyperFactory) -> None:
             is_flag=True,
             mutually_exclusive=["schema"],
         )(),
+        no_default: bool = typer.Option(
+            False,
+            "--no-default",
+            help="Leave the default connection unchanged.",
+            is_flag=True,
+        ),
         **options,
     ) -> CommandResult:
-        """Signs in with Snowflake OAuth for local applications and changes the default connection."""
+        """Signs in with Snowflake OAuth for local applications and changes the default connection unless --no-default is passed."""
         if connector_adapter.login_unsupported_on_this_platform():
             raise CliError("snow auth login is not supported on Windows.")
         if account is None:
@@ -188,6 +210,7 @@ def register_login(app: SnowTyperFactory) -> None:
             clear_database=clear_database,
             clear_schema=clear_schema,
             connection_name=connection_name,
+            set_default=not no_default,
         )
 
 
