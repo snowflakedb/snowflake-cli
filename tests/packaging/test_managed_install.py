@@ -30,6 +30,7 @@ import tomlkit
 from pytest_httpserver import HTTPServer
 from snowflake.cli._plugins.upgrade.trust import MANIFEST_SIG_NAME, sign_manifest
 
+from tests.packaging.auth_login_hint import assert_has_hint
 from tests.upgrade.manifest_signing import generate_test_rsa_keypair
 
 requires_posix_shell = pytest.mark.skipif(
@@ -146,6 +147,40 @@ def _test_keys(tmp_path: Path) -> tuple[bytes, Path]:
     return private_pem, pub_file
 
 
+def _run_in_pty(
+    command: list[str], *, env: dict[str, str], cwd: Path | None
+) -> subprocess.CompletedProcess[str]:
+    """Run with stdin and stdout on a pseudo-terminal, as a person would."""
+    import pty
+    import select
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        if cwd is not None:
+            os.chdir(cwd)
+        os.execvpe(command[0], command, env)
+    chunks: list[bytes] = []
+    while True:
+        ready, _, _ = select.select([fd], [], [], 60)
+        if not ready:
+            os.kill(pid, 9)
+            raise AssertionError("install.sh produced no output for 60s")
+        try:
+            data = os.read(fd, 4096)
+        except OSError:  # EIO: the child closed the terminal
+            break
+        if not data:
+            break
+        chunks.append(data)
+    _, status = os.waitpid(pid, 0)
+    return subprocess.CompletedProcess(
+        command,
+        os.waitstatus_to_exitcode(status),
+        stdout=b"".join(chunks).decode(errors="replace"),
+        stderr="",
+    )
+
+
 def _run_install(
     tmp_path: Path,
     httpserver: HTTPServer,
@@ -155,6 +190,7 @@ def _run_install(
     args: list[str] | None = None,
     check: bool = True,
     cwd: Path | None = None,
+    tty: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     home = tmp_path / "home"
     home.mkdir(parents=True, exist_ok=True)
@@ -175,15 +211,19 @@ def _run_install(
     env.pop("SNOWFLAKE_CLI_VERSION", None)
     if extra_env:
         env.update(extra_env)
-    result = subprocess.run(
-        ["sh", str(INSTALL_SH), *(args or [])],
-        check=False,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=60,
-    )
+    command = ["sh", str(INSTALL_SH), *(args or [])]
+    if tty:
+        result = _run_in_pty(command, env=env, cwd=cwd)
+    else:
+        result = subprocess.run(
+            command,
+            check=False,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+        )
     if check and result.returncode != 0:
         raise AssertionError(
             f"install.sh exited {result.returncode}\n"
@@ -263,6 +303,103 @@ def test_install_sh_prints_export_path_when_skip_path_prompt(
     assert f'export PATH="{bin_dir}:$PATH"' in result.stdout
     assert not (home / ".bashrc").exists()
     assert "SKIP_PATH_PROMPT" in result.stdout
+
+
+# A person at a terminal. /.dockerenv forces NON_INTERACTIVE in install.sh, so
+# these cannot run inside a container.
+requires_interactive_host = pytest.mark.skipif(
+    Path("/.dockerenv").exists(),
+    reason="install.sh is always non-interactive inside a container.",
+)
+
+
+@requires_posix_shell
+@requires_interactive_host
+@pytest.mark.parametrize(
+    "extra_env",
+    [{"NON_INTERACTIVE": ""}, {"NON_INTERACTIVE": "", "SKIP_PATH_PROMPT": "1"}],
+    ids=["default", "skip-path-prompt"],
+)
+def test_install_sh_prints_auth_login_hint_to_a_terminal(
+    tmp_path: Path, httpserver: HTTPServer, extra_env: dict[str, str]
+):
+    private_pem, pub_file = _test_keys(tmp_path)
+    _serve_release(httpserver, tmp_path, "3.13.1", private_pem)
+
+    result = _run_install(tmp_path, httpserver, pub_file, extra_env=extra_env, tty=True)
+
+    assert_has_hint(result.stdout)
+
+
+@requires_posix_shell
+@requires_interactive_host
+def test_install_sh_prints_auth_login_hint_last(tmp_path: Path, httpserver: HTTPServer):
+    private_pem, pub_file = _test_keys(tmp_path)
+    _serve_release(httpserver, tmp_path, "3.13.1", private_pem)
+
+    result = _run_install(
+        tmp_path,
+        httpserver,
+        pub_file,
+        extra_env={"NON_INTERACTIVE": "", "SKIP_PATH_PROMPT": "1"},
+        tty=True,
+    )
+
+    assert result.stdout.index("SKIP_PATH_PROMPT") < result.stdout.index(
+        "snow auth login"
+    )
+
+
+@requires_posix_shell
+@pytest.mark.parametrize(
+    "extra_env, tty",
+    [
+        ({"NON_INTERACTIVE": "1"}, True),
+        ({"NON_INTERACTIVE": "1", "SKIP_PATH_PROMPT": "1"}, True),
+        ({"NON_INTERACTIVE": "", "DOCKER_ENV": "1"}, True),
+        ({"NON_INTERACTIVE": ""}, False),
+        ({"NON_INTERACTIVE": "1"}, False),
+    ],
+    ids=[
+        "tty-non-interactive",
+        "tty-non-interactive-skip-path-prompt",
+        "tty-docker",
+        "piped-stdout",
+        "piped-non-interactive",
+    ],
+)
+def test_install_sh_hides_auth_login_hint_when_not_interactive(
+    tmp_path: Path, httpserver: HTTPServer, extra_env: dict[str, str], tty: bool
+):
+    private_pem, pub_file = _test_keys(tmp_path)
+    _serve_release(httpserver, tmp_path, "3.13.1", private_pem)
+
+    result = _run_install(tmp_path, httpserver, pub_file, extra_env=extra_env, tty=tty)
+
+    assert "Installed Snowflake CLI v3.13.1 successfully" in result.stdout
+    assert "snow auth login" not in result.stdout
+    assert "ENABLE_AUTH_COMMANDS" not in result.stdout
+
+
+@requires_posix_shell
+@requires_interactive_host
+def test_install_sh_failed_install_does_not_print_auth_login_hint(
+    tmp_path: Path, httpserver: HTTPServer
+):
+    private_pem, pub_file = _test_keys(tmp_path)
+    _serve_release(httpserver, tmp_path, "3.13.1", private_pem, checksum="0" * 64)
+
+    result = _run_install(
+        tmp_path,
+        httpserver,
+        pub_file,
+        extra_env={"NON_INTERACTIVE": ""},
+        check=False,
+        tty=True,
+    )
+
+    assert result.returncode != 0
+    assert "snow auth login" not in result.stdout
 
 
 def _assert_path_block(path: Path, bin_dir: Path, *, present: bool) -> None:
