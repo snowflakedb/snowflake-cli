@@ -36,6 +36,7 @@ class UnitTestScriptRow:
     script_name: str = "UNKNOWN"
     status: UnitTestScriptStatus = UnitTestScriptStatus.UNKNOWN
     error_message: Optional[str] = None
+    output: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> Optional["UnitTestScriptRow"]:
@@ -58,12 +59,14 @@ class UnitTestScriptRow:
             status = UnitTestScriptStatus.UNKNOWN
 
         error_message = data.get("error_message")
+        output = data.get("output")
         return cls(
             script_name=sanitize_for_terminal(str(script_name)),
             status=status,
             error_message=(
                 sanitize_for_terminal(str(error_message)) if error_message else None
             ),
+            output=sanitize_for_terminal(str(output)) if output else None,
         )
 
 
@@ -128,7 +131,15 @@ class UnitTestReporter(Reporter[UnitTestScriptRow]):
             cli_console.styled_message("\n")
 
             if row.status == UnitTestScriptStatus.FAIL and row.error_message:
-                cli_console.styled_message(f"  └─ {row.error_message}\n")
+                self._print_detail(row.error_message)
+            elif row.status == UnitTestScriptStatus.PASS and row.output:
+                self._print_detail(row.output)
+
+    @staticmethod
+    def _print_detail(text: str) -> None:
+        # Align continuation lines with the text after the "└─" marker.
+        indented_text = text.replace("\n", "\n     ")
+        cli_console.styled_message(f"  └─ {indented_text}\n")
 
     def _generate_summary_renderables(self) -> List[Text]:
         total = self._summary.total

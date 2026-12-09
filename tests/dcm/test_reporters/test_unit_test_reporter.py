@@ -57,6 +57,83 @@ class TestUnitTestReporter:
         assert "expected 10 rows, got 3" in output
         assert "1 failed" in output
 
+    def test_passing_script_prints_output(self):
+        data = {
+            "status": "SUCCESSFUL",
+            "scripts": [
+                {
+                    "script_name": "insert_refresh_expect",
+                    "passed": True,
+                    "output": "hello",
+                }
+            ],
+        }
+        output = capture_reporter_output(UnitTestReporter(), FakeCursor(data))
+        assert "insert_refresh_expect" in output
+        assert "PASS" in output
+        assert "  └─ hello" in output
+        assert "1 passed" in output
+
+    def test_passing_script_indents_every_line_of_multiline_output(self):
+        data = {
+            "status": "SUCCESSFUL",
+            "scripts": [
+                {
+                    "script_name": "multi_line_script",
+                    "passed": True,
+                    "output": "first\nsecond\nthird",
+                }
+            ],
+        }
+        output = capture_reporter_output(UnitTestReporter(), FakeCursor(data))
+        assert "  └─ first\n     second\n     third\n" in output
+
+    @pytest.mark.parametrize("script_output", [None, ""])
+    def test_passing_script_without_output_prints_no_detail_line(self, script_output):
+        data = {
+            "status": "SUCCESSFUL",
+            "scripts": [
+                {
+                    "script_name": "quiet_script",
+                    "passed": True,
+                    "output": script_output,
+                }
+            ],
+        }
+        output = capture_reporter_output(UnitTestReporter(), FakeCursor(data))
+        assert "quiet_script" in output
+        assert "└─" not in output
+
+    def test_failing_script_indents_every_line_of_multiline_error_message(self):
+        data = {
+            "status": "FAILED",
+            "scripts": [
+                {
+                    "script_name": "multi_line_failure",
+                    "passed": False,
+                    "error_message": "first\nsecond\nthird",
+                }
+            ],
+        }
+        output = capture_reporter_output(UnitTestReporter(), FakeCursor(data))
+        assert "  └─ first\n     second\n     third\n" in output
+
+    def test_failing_script_does_not_print_output(self):
+        data = {
+            "status": "FAILED",
+            "scripts": [
+                {
+                    "script_name": "check_orders",
+                    "passed": False,
+                    "error_message": "expected 10 rows, got 3",
+                    "output": "hello",
+                }
+            ],
+        }
+        output = capture_reporter_output(UnitTestReporter(), FakeCursor(data))
+        assert "expected 10 rows, got 3" in output
+        assert "hello" not in output
+
     def test_script_with_unrecognized_passed_value_counts_and_renders_as_failure(self):
         """An UNKNOWN status (missing/non-boolean 'passed') is not a clean
         pass, so it must count and render the same as an outright failure -
@@ -174,6 +251,13 @@ class TestUnitTestScriptRow:
         assert row.script_name == "my_script"
         assert row.status == UnitTestScriptStatus.PASS
         assert row.error_message is None
+        assert row.output is None
+
+    def test_from_dict_with_output(self):
+        data = {"script_name": "my_script", "passed": True, "output": "hello"}
+        row = UnitTestScriptRow.from_dict(data)
+        assert row is not None
+        assert row.output == "hello"
 
     def test_from_dict_with_failing_script(self):
         data = {
@@ -222,8 +306,10 @@ class TestUnitTestScriptRow:
             "script_name": "SCRIPT\x1b[31mRED\x1b[0m",
             "passed": False,
             "error_message": "ERR\x1b[32mGREEN\x1b[0m",
+            "output": "OUT\x1b[33mYELLOW\x1b[0m",
         }
         row = UnitTestScriptRow.from_dict(data)
         assert row is not None
         assert "\x1b" not in row.script_name
         assert "\x1b" not in row.error_message
+        assert "\x1b" not in row.output
