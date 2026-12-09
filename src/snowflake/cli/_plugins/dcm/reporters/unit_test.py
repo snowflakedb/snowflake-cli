@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Iterator, List, Optional
 
+from rich.table import Table
 from rich.text import Text
 from snowflake.cli._plugins.dcm import styles
 from snowflake.cli._plugins.dcm.reporters.base import Reporter, cli_console
@@ -71,8 +72,8 @@ class UnitTestScriptRow:
 
 
 class UnitTestReporter(Reporter[UnitTestScriptRow]):
-    STATUS_WIDTH = 11
     _DATA_KEY = "scripts"
+    _DETAIL_MARKER = "  └─ "
 
     @dataclass
     class Summary:
@@ -115,19 +116,22 @@ class UnitTestReporter(Reporter[UnitTestScriptRow]):
                 yield parsed
 
     def print_renderables(self, data: Iterator[UnitTestScriptRow]) -> None:
-        for row in data:
+        for index, row in enumerate(data):
+            if index > 0:
+                cli_console.styled_message("\n")
+
             if row.status == UnitTestScriptStatus.PASS:
-                status_text = "✓ PASS"
+                status_text = "PASSED"
                 style = styles.PASS_STYLE
             else:
-                status_text = "✗ FAIL"
+                status_text = "FAILED"
                 style = styles.FAIL_STYLE
 
             cli_console.styled_message(
-                status_text.ljust(self.STATUS_WIDTH) + " ",
-                style=style,
+                row.script_name, style=styles.DOMAIN_STYLE + styles.BOLD_STYLE
             )
-            cli_console.styled_message(row.script_name, style=styles.DOMAIN_STYLE)
+            cli_console.styled_message("  ")
+            cli_console.styled_message(status_text, style=style + styles.BOLD_STYLE)
             cli_console.styled_message("\n")
 
             if row.status == UnitTestScriptStatus.FAIL and row.error_message:
@@ -135,11 +139,15 @@ class UnitTestReporter(Reporter[UnitTestScriptRow]):
             elif row.status == UnitTestScriptStatus.PASS and row.output:
                 self._print_detail(row.output)
 
-    @staticmethod
-    def _print_detail(text: str) -> None:
-        # Align continuation lines with the text after the "└─" marker.
-        indented_text = text.replace("\n", "\n     ")
-        cli_console.styled_message(f"  └─ {indented_text}\n")
+    @classmethod
+    def _print_detail(cls, text: str) -> None:
+        # A two-column grid lets rich wrap long lines at the console width while
+        # keeping every line aligned with the text after the marker.
+        grid = Table.grid()
+        grid.add_column(no_wrap=True)
+        grid.add_column(overflow="fold")
+        grid.add_row(cls._DETAIL_MARKER, Text(text))
+        cli_console.renderable(grid, soft_wrap=False)
 
     def _generate_summary_renderables(self) -> List[Text]:
         total = self._summary.total

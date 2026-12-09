@@ -14,6 +14,8 @@
 from unittest import mock
 
 import pytest
+from rich.style import Style
+from rich.table import Table
 from snowflake.cli._plugins.dcm.reporters.unit_test import (
     UnitTestReporter,
     UnitTestScriptRow,
@@ -23,9 +25,17 @@ from snowflake.cli.api.exceptions import CliError
 
 from tests.dcm.test_reporters.utils import (
     CLI_CONSOLE_PATH,
+    RENDERABLE_PATH,
     FakeCursor,
     capture_reporter_output,
+    capture_reporter_renderables,
+    render_to_text,
 )
+
+
+def _strip_line_ends(text: str) -> str:
+    """Drop the trailing spaces rich pads grid cells with."""
+    return "\n".join(line.rstrip() for line in text.split("\n"))
 
 
 class TestUnitTestReporter:
@@ -69,10 +79,87 @@ class TestUnitTestReporter:
             ],
         }
         output = capture_reporter_output(UnitTestReporter(), FakeCursor(data))
-        assert "insert_refresh_expect" in output
-        assert "PASS" in output
-        assert "  └─ hello" in output
+        assert "insert_refresh_expect  PASSED\n  └─ hello\n" in _strip_line_ends(output)
         assert "1 passed" in output
+
+    def test_multiple_scripts_show_name_then_status_separated_by_empty_lines(self):
+        data = {
+            "status": "FAILED",
+            "scripts": [
+                {"script_name": "script_a", "passed": True, "output": "hello"},
+                {"script_name": "script_b", "passed": True},
+                {
+                    "script_name": "script_c",
+                    "passed": False,
+                    "error_message": "boom",
+                },
+            ],
+        }
+        output = capture_reporter_output(UnitTestReporter(), FakeCursor(data))
+        assert _strip_line_ends(output).startswith(
+            "script_a  PASSED\n"
+            "  └─ hello\n"
+            "\n"
+            "script_b  PASSED\n"
+            "\n"
+            "script_c  FAILED\n"
+            "  └─ boom\n"
+        )
+        assert "✓" not in output
+        assert "✗" not in output
+
+    def test_name_and_status_are_bold_and_status_is_colored(self):
+        data = {
+            "status": "FAILED",
+            "scripts": [
+                {"script_name": "script_a", "passed": True},
+                {"script_name": "script_b", "passed": False},
+            ],
+        }
+        with mock.patch(CLI_CONSOLE_PATH) as styled_message, mock.patch(
+            RENDERABLE_PATH
+        ):
+            with pytest.raises(CliError):
+                UnitTestReporter().process(FakeCursor(data))
+
+        styles_by_text = {
+            c.args[0]: c.kwargs.get("style", Style())
+            for c in styled_message.call_args_list
+        }
+        for name in ("script_a", "script_b"):
+            assert styles_by_text[name].bold
+        assert styles_by_text["PASSED"].bold
+        assert styles_by_text["PASSED"].color.name == "green"
+        assert styles_by_text["FAILED"].bold
+        assert styles_by_text["FAILED"].color.name == "red"
+
+    def test_long_detail_wraps_at_console_width_and_keeps_indent(self):
+        words = " ".join(f"word{i}" for i in range(20))
+        data = {
+            "status": "SUCCESSFUL",
+            "scripts": [{"script_name": "long", "passed": True, "output": words}],
+        }
+        renderables = capture_reporter_renderables(UnitTestReporter(), FakeCursor(data))
+        (grid,) = [r for r in renderables if isinstance(r, Table)]
+
+        lines = _strip_line_ends(render_to_text(grid, width=40)).splitlines()
+        assert len(lines) > 1
+        assert lines[0].startswith("  └─ word0")
+        assert all(line.startswith("     ") for line in lines[1:])
+        assert " ".join(line[5:] for line in lines) == words
+
+    def test_long_detail_without_spaces_is_folded_not_truncated(self):
+        token = "x" * 100
+        data = {
+            "status": "SUCCESSFUL",
+            "scripts": [{"script_name": "long", "passed": True, "output": token}],
+        }
+        renderables = capture_reporter_renderables(UnitTestReporter(), FakeCursor(data))
+        (grid,) = [r for r in renderables if isinstance(r, Table)]
+
+        lines = _strip_line_ends(render_to_text(grid, width=40)).splitlines()
+        assert all(line.startswith("     ") for line in lines[1:])
+        assert "".join(line[5:] for line in lines) == token
 
     def test_passing_script_indents_every_line_of_multiline_output(self):
         data = {
@@ -86,7 +173,7 @@ class TestUnitTestReporter:
             ],
         }
         output = capture_reporter_output(UnitTestReporter(), FakeCursor(data))
-        assert "  └─ first\n     second\n     third\n" in output
+        assert "  └─ first\n     second\n     third\n" in _strip_line_ends(output)
 
     @pytest.mark.parametrize("script_output", [None, ""])
     def test_passing_script_without_output_prints_no_detail_line(self, script_output):
@@ -116,7 +203,7 @@ class TestUnitTestReporter:
             ],
         }
         output = capture_reporter_output(UnitTestReporter(), FakeCursor(data))
-        assert "  └─ first\n     second\n     third\n" in output
+        assert "  └─ first\n     second\n     third\n" in _strip_line_ends(output)
 
     def test_failing_script_does_not_print_output(self):
         data = {
