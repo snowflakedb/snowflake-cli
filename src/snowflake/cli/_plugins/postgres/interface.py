@@ -134,6 +134,14 @@ TEST_CONNECTION_DOCS = CommandDocs(
             code("--enhanced-exit-codes"),
             " is set, and with 0 when every check passed.",
         ),
+        plain_text(
+            "Standard output carries the result table, one row per check, and is "
+            "the place to look for which check failed. Standard error carries the "
+            "single-line error that starts with the failure code. Scripts should "
+            "read the exit code and the code column rather than the error text. "
+            "The login check needs the psql client on PATH. Without it, the login "
+            "row shows SKIP and a warning is printed.",
+        ),
     ),
     examples=(
         Example(
@@ -153,6 +161,46 @@ TEST_CONNECTION_DOCS = CommandDocs(
         Example(
             description=plain_text("Supply each part as a separate option:"),
             command="snow postgres test-connection --pg-host abc123.postgres.snowflake.app --pg-port 5432 --pg-database postgres --pg-username snowflake_admin --pg-password ...",
+        ),
+        Example(
+            description=plain_text(
+                "A failed check prints the result table on standard output, then "
+                "the error on standard error. The check stops the run. Here the "
+                "TCP connection was refused:"
+            ),
+            command="snow postgres test-connection localhost --pg-port 1",
+            output=(
+                "+--------------------------------------------------------------+\n"
+                "| check | status | code | detail                               |\n"
+                "|-------+--------+------+--------------------------------------|\n"
+                "| dns   | PASS   | 0    | Resolved localhost to ::1, 127.0.0.1 |\n"
+                "| tcp   | FAIL   | 5412 | Connection refused on port 1         |\n"
+                "+--------------------------------------------------------------+\n"
+                "\n"
+                "╭─ Error ──────────────────────────────────────────────────────────────╮\n"
+                "│ 5412: tcp check failed. Connection refused on port 1. Check that the │\n"
+                "│ instance is running and the port is correct.                         │\n"
+                "╰──────────────────────────────────────────────────────────────────────╯"
+            ),
+        ),
+        Example(
+            description=plain_text(
+                "A host that is reachable but does not speak the Postgres protocol "
+                "fails the TLS check:"
+            ),
+            command="snow postgres test-connection example.com --pg-port 443 --timeout 5",
+            output=(
+                "+-------------------------------------------------------------------------------+\n"
+                "| check | status | code | detail                                                |\n"
+                "|-------+--------+------+-------------------------------------------------------|\n"
+                "| dns   | PASS   | 0    | Resolved example.com to 104.20.23.154, 172.66.147.243 |\n"
+                "| tcp   | PASS   | 0    | Connected to 104.20.23.154:443 in 5 ms                |\n"
+                "| tls   | FAIL   | 5413 | The server did not answer the Postgres SSLRequest     |\n"
+                "+-------------------------------------------------------------------------------+\n"
+                "\n"
+                "5413: tls check failed. The server did not answer the Postgres SSLRequest. "
+                "A proxy or firewall may be blocking or intercepting TLS on this port."
+            ),
         ),
     ),
 )

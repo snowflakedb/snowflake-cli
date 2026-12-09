@@ -20,6 +20,7 @@
 * Configuring a Snowflake App Runtime project with `snowflake.yml`, alone or with an `app.yml` that does not set `version: 2`, is deprecated and will stop being supported in an upcoming version. `snow app` commands on such a project now print a warning to stderr that links to the migration guide. Move the deployment settings to an `app.yml` with `version: 2`. Native App projects are not affected.
 
 ## New additions
+* Added `snow postgres test-connection`, which tests network connectivity from this machine to a Snowflake Postgres instance. It checks DNS, TCP, TLS, and, when a user name and password are given and `psql` is installed, login. Give a URL, `--pg-*` options, or `--instance-name` to look the host up over a Snowflake connection.
 * `snow auth login` and `snow auth list` are now available in preview. Enable them with `SNOWFLAKE_CLI_FEATURES_ENABLE_AUTH_COMMANDS=true`, or `enable_auth_commands = true` under `[cli.features]` in `config.toml`. `snow auth login` is not supported on Windows.
 
 ## Fixes and improvements

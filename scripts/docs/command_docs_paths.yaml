@@ -96,6 +96,7 @@ object/create.mdx: content/en/developer-guide/snowflake-cli/command-reference/ob
 object/describe.mdx: content/en/developer-guide/snowflake-cli/command-reference/object-commands/describe.mdx
 object/drop.mdx: content/en/developer-guide/snowflake-cli/command-reference/object-commands/drop.mdx
 object/list.mdx: content/en/developer-guide/snowflake-cli/command-reference/object-commands/list.mdx
+postgres/test-connection.mdx: content/en/developer-guide/snowflake-cli/command-reference/postgres-commands/test-connection.mdx
 snowpark/build.mdx: content/en/developer-guide/snowflake-cli/command-reference/snowpark-commands/build.mdx
 snowpark/deploy.mdx: content/en/developer-guide/snowflake-cli/command-reference/snowpark-commands/deploy.mdx
 snowpark/describe.mdx: content/en/developer-guide/snowflake-cli/command-reference/snowpark-commands/describe.mdx
