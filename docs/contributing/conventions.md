@@ -275,7 +275,7 @@ with cc.phase("Building...", "Done."): # grouped output block
     cc.step("Step B")
 ```
 
-## Trace span names
+## Trace spans
 
 Command traces use `get_cli_context().metrics.span(name)` (a context manager)
 or `@span(name)` (a decorator). The name is the only free-form field on a span,
@@ -292,12 +292,13 @@ become underscores (`build-image` → `build_image`).
 | Work that belongs to one command | `cmd.<group>[.<subgroup>].<command>.<phase>[.<step>]` | `cmd.snowpark.deploy.upload` |
 
 `area` is one of `startup`, `config`, `plugins`, `project`, `connection`,
-`output`. `phase` is one of:
+`output`. `phase` is one of the words below, picked by the purpose of the work,
+not by the kind of SQL it runs:
 
 | Phase | Work |
 |---|---|
-| `validate` | local checks, no Snowflake I/O |
-| `resolve` | read remote state (SHOW, DESCRIBE, SELECT) |
+| `validate` | check that the command can run: arguments, local files, project definition, read-only precondition checks (role, version) |
+| `resolve` | read the remote state the command needs to plan its work (SHOW, DESCRIBE, SELECT) |
 | `build` | produce local artifacts (bundle, zip, image) |
 | `provision` | DDL and grants |
 | `upload` | PUT or stage sync |
@@ -307,10 +308,41 @@ become underscores (`build-image` → `build_image`).
 | `cleanup` | best-effort teardown |
 | `confirm` | an interactive prompt |
 
+A read that can only pass or fail is `validate`; a read whose result changes
+what the command does next is `resolve`.
+
 Names that already exist outside these grammars (`bundle`, `sql.client_query`,
 `action.app_pkg.deploy`, `snowflake_app.*`, …) stay as they are. Do not add new
 names in those families; add the new name to the test's legacy allowlist only
 when an existing call must keep a frozen name.
+
+The name lint does not check where spans go. Follow these rules:
+
+- Phases are root spans, and steps nest one level under their phase. Never wrap
+  a whole command.
+- Every statement that can do I/O or raise runs inside a phase. Only argument
+  checks before the first phase and a final verdict such as
+  `raise CliError(output)` may stay outside.
+- Helper work goes in the phase it serves: a temporary stage for a PUT is the
+  step `<command>.upload.stage`. Each phase appears once per command;
+  independent sub-flows of one kind use `<phase>.<subflow>`.
+- Add a step only when two failures would otherwise share a span and an error
+  class. A command that runs one statement (`list`, `drop`) gets no span.
+- Put the span inside an error-translating `try`, so it records the original
+  `ProgrammingError` and errno. Record a swallowed error with
+  `span.finish(error=err)`.
+- Open `cmd.*` spans in code that belongs to one command. A helper that several
+  commands call opens none; each caller wraps the call.
+- Main thread only, never inside a generator, and one span around a loop rather
+  than one per item.
+- Never put a flag in a name; the event's `command_flags` records it. If a flag
+  changes what a span measures (`cmd.dbt.execute.process` with `--run-async`),
+  keep the name and say so in the PR description.
+- Aim for 20 or fewer new spans per command run, and stay within depth 5.
+
+A PR that only adds spans takes the `skip-release-notes` label. Its description
+shows the final span tree for each flag that changes the flow, and, for each
+tested failure, the deepest failed span with its `error` and `error_code`.
 
 To assert completed spans in tests, use `CompletedSpans` (see
 [testing.md](testing.md#testing-trace-spans)).

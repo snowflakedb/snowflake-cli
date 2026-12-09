@@ -153,8 +153,29 @@ spans.assert_absent("core.config.load")
 
 `span("name")` is a root. `span("name", parent="...")` is a child.
 
+A failure, on the error event (a failed run sends both events):
+
+```python
+spans = CompletedSpans.from_error(mock_connect.mocked_ctx).prefix("cmd.dbt.execute.")
+spans.assert_error("cmd.dbt.execute.process", "ProgrammingError", code=3001)
+```
+
 For spans recorded on `SnowCliMainTyper.__call__` (config peek,
 auto-upgrade), use `runner.invoke_via_typer`, not `runner.invoke`.
+
+For a command you instrument, test:
+
+1. a success path for each flag that changes the flow;
+2. one failure per phase and per step, with the original error class and code;
+3. a canary: put a marker string in every user value, including mocked server
+   responses, fail the command at each phase, and assert that the marker is in
+   no event (compare in lower case). Where the failure message can carry the
+   marker, first assert that it does, or the case cannot fail.
+
+Spans come breadth-first, so `assert_exactly` lists every depth-1 span before
+any depth-2 span. To fail one query, replace `mock_connect.mocked_ctx.execute_string`
+with a function that dispatches on the query prefix. The root `conftest.py`
+already resets metrics before each test.
 
 See `tests/test_span_assert.py` for the rest of the helper.
 
