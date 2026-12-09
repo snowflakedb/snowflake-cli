@@ -38,6 +38,7 @@ from snowflake.cli._plugins.dbt.manager import (
 from snowflake.cli._plugins.object.command_aliases import add_object_command_aliases
 from snowflake.cli._plugins.object.commands import scope_option
 from snowflake.cli._plugins.stage.commands import copy as stage_copy
+from snowflake.cli.api.cli_global_context import get_cli_context
 from snowflake.cli.api.commands.command_docs import (
     DBT_DEPLOY_FORCE_WARNING,
     DBT_LIVE_VERSION_REQUIRED,
@@ -1140,19 +1141,23 @@ for cmd in DBT_COMMANDS:
                 external_access_integrations=external_access_integrations,
             )
 
-            try:
-                columns = [column.name for column in result.description]
-                success_column_index = columns.index(RESULT_COLUMN_NAME)
-                stdout_column_index = columns.index(OUTPUT_COLUMN_NAME)
-            except ValueError:
-                raise CliError("Malformed server response")
-            try:
-                is_success, output = [
-                    (row[success_column_index], row[stdout_column_index])
-                    for row in result
-                ][-1]
-            except IndexError:
-                raise CliError("No data returned from server")
+            metrics = get_cli_context().metrics
+            with metrics.span("cmd.dbt.execute.fetch"):
+                try:
+                    with metrics.span("cmd.dbt.execute.fetch.columns"):
+                        columns = [column.name for column in result.description]
+                        success_column_index = columns.index(RESULT_COLUMN_NAME)
+                        stdout_column_index = columns.index(OUTPUT_COLUMN_NAME)
+                except ValueError:
+                    raise CliError("Malformed server response")
+                try:
+                    with metrics.span("cmd.dbt.execute.fetch.rows"):
+                        is_success, output = [
+                            (row[success_column_index], row[stdout_column_index])
+                            for row in result
+                        ][-1]
+                except IndexError:
+                    raise CliError("No data returned from server")
 
             if is_success is True:
                 return MessageResult(output)

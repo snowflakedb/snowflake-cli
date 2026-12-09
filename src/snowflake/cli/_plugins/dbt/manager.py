@@ -37,6 +37,7 @@ from snowflake.cli._plugins.dbt.constants import (
 from snowflake.cli._plugins.dbt.exclusions import DeployExclusions
 from snowflake.cli._plugins.object.manager import ObjectManager
 from snowflake.cli._plugins.stage.manager import StageManager
+from snowflake.cli.api.cli_global_context import span
 from snowflake.cli.api.console import cli_console
 from snowflake.cli.api.constants import DEFAULT_SIZE_LIMIT_MB, ObjectType
 from snowflake.cli.api.exceptions import CliArgumentError, CliError
@@ -855,6 +856,7 @@ class DBTManager(SqlExecutionMixin):
         with target_env_file.open(mode="w") as tfd:
             tfd.write(content)
 
+    @span("cmd.dbt.execute.process")
     def execute(
         self,
         dbt_command: str,
