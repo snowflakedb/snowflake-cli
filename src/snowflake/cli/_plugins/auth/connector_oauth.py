@@ -44,6 +44,7 @@ from packaging.version import Version
 from snowflake.cli._plugins.auth.connector_adapter import (
     SessionTokens,
     connect_capturing_session,
+    redact_oauth_parameters,
     session_user_cache_key,
     signs_in_once,
 )
@@ -310,10 +311,30 @@ def _sign_in_cancelled(target: SignInTarget) -> CliConnectionError:
 
 
 def _sign_in_failed(target: SignInTarget, error: SnowflakeError) -> CliConnectionError:
-    log.debug("Sign-in failed for account %s", target.account, exc_info=error)
+    _redact_in_place(error)
     detail = str(error).strip().rstrip(".")
+    # No exc_info: a traceback adds nothing the redacted detail does not say.
+    log.debug("Sign-in failed for account %s: %s", target.account, detail)
     return CliConnectionError(
         f"Sign-in failed: {detail}. Check the account and try again."
+    )
+
+
+def _redact_in_place(error: SnowflakeError) -> None:
+    """Mask OAuth query values in the connector error itself.
+
+    Callers raise the CLI error ``from error``, so this exception stays on
+    ``__cause__``. The ``--debug`` traceback, the JSON error payload and the
+    log file print its message. The class, ``errno`` and ``sqlstate`` stay as
+    they are, because telemetry reads them from the cause.
+    """
+    for name in ("msg", "raw_msg"):
+        value = getattr(error, name, None)
+        if isinstance(value, str):
+            setattr(error, name, redact_oauth_parameters(value))
+    error.args = tuple(
+        redact_oauth_parameters(arg) if isinstance(arg, str) else arg
+        for arg in error.args
     )
 
 

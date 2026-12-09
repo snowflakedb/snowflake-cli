@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,12 +42,8 @@ log = logging.getLogger(__name__)
 
 
 def login_unsupported_on_this_platform() -> bool:
-    """Whether ``snow auth login`` is blocked here.
-
-    It is blocked on Windows with connector 4. A move to connector 5 deletes
-    this function and its caller.
-    """
-    return IS_WINDOWS and not IS_V5_DRIVER
+    """Whether ``snow auth login`` is blocked here. It is blocked on Windows."""
+    return IS_WINDOWS
 
 
 def session_user_cache_key(name: str) -> str:
@@ -83,6 +80,21 @@ class SessionNotStoredError(Exception):
 
     Internal. Login turns it into a note on its success message.
     """
+
+
+# OAuth values that can appear in a connector error, such as a pasted redirect
+# URL (``?code=...&state=...``). ``\b`` keeps ``error_code=`` and ``sqlstate=``
+# out of the match.
+_OAUTH_PARAMETER = re.compile(
+    r"\b(code|state|code_verifier|access_token|refresh_token|id_token"
+    r"|client_secret)=[^&\s'\"<>]+",
+    re.IGNORECASE,
+)
+
+
+def redact_oauth_parameters(text: str) -> str:
+    """``text`` with OAuth query values masked, for an error or a log line."""
+    return _OAUTH_PARAMETER.sub(lambda match: f"{match.group(1)}=***", text)
 
 
 @dataclass

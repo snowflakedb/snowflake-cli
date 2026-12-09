@@ -20,6 +20,7 @@
 * Configuring a Snowflake App Runtime project with `snowflake.yml`, alone or with an `app.yml` that does not set `version: 2`, is deprecated and will stop being supported in an upcoming version. `snow app` commands on such a project now print a warning to stderr that links to the migration guide. Move the deployment settings to an `app.yml` with `version: 2`. Native App projects are not affected.
 
 ## New additions
+* `snow auth login` and `snow auth list` are now available in preview. Enable them with `SNOWFLAKE_CLI_FEATURES_ENABLE_AUTH_COMMANDS=true`, or `enable_auth_commands = true` under `[cli.features]` in `config.toml`. `snow auth login` is not supported on Windows.
 
 ## Fixes and improvements
 * Snowflake App Runtime projects accept a qualified `name` (`DB.SCHEMA.NAME` or `SCHEMA.NAME`) in the mapping form of `code_stage` and `code_workspace`, as the string form already did. Versions 3.32.1 and earlier created a stage or workspace literally named `DB.SCHEMA.NAME` from such a value, and builds could not read from that stage. Versions 3.33.0 to 3.35.0 rejected the value. A stage created under the dotted name is not removed, so drop it manually. A `database` or `schema` that conflicts with the qualified `name` is an error.

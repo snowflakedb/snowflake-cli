@@ -3515,31 +3515,29 @@
                                                                                   
    Usage: root auth login [OPTIONS] [ACCOUNT] [global options]                    
                                                                                   
-   Signs in with Snowflake OAuth for local applications and changes the default   
-   connection unless --no-default is passed.                                      
+   Signs in to your Snowflake account.                                            
+                                                                                  
+   This command is not supported on Windows.                                      
+                                                                                  
+   It uses Snowflake OAuth for local applications to create a secure connection,  
+   and makes that connection the default for further use. Connections are keyed   
+   by account, user, host, and role.                                              
                                                                                   
   +- Arguments ------------------------------------------------------------------+
   |   account      [ACCOUNT]  Account to sign in to. A URL sets the account      |
   |                           host.                                              |
   +------------------------------------------------------------------------------+
   +- Options --------------------------------------------------------------------+
-  | --connection-name  -n      TEXT  Name for this connection. The derived name  |
-  |                                  uses the account, the session user, and the |
-  |                                  role when one is passed. In a terminal, a   |
-  |                                  different free name asks before a rename.   |
-  | --host                     TEXT  Custom account host. Omitted uses the host  |
+  | --connection-name  -n      TEXT  Name for this connection. When omitted,     |
+  |                                  derived from the account, the session user, |
+  |                                  and the role when one is passed.            |
+  | --host                     TEXT  Custom account host. Defaults to the host   |
   |                                  of an account URL, or else the public       |
-  |                                  account host. A different host writes a     |
-  |                                  different connection.                       |
-  | --role                     TEXT  Connection role. A different role writes a  |
-  |                                  different connection. Omitted uses the      |
-  |                                  connection with no role.                    |
-  | --warehouse                TEXT  Connection warehouse. Omitted leaves the    |
-  |                                  stored warehouse unchanged.                 |
-  | --database                 TEXT  Connection database. Omitted leaves the     |
-  |                                  stored database unchanged.                  |
-  | --schema                   TEXT  Connection schema. Omitted leaves the       |
-  |                                  stored schema unchanged.                    |
+  |                                  account host.                               |
+  | --role                     TEXT  Role for this connection.                   |
+  | --warehouse                TEXT  Warehouse for this connection.              |
+  | --database                 TEXT  Database for this connection.               |
+  | --schema                   TEXT  Schema for this connection.                 |
   | --clear-warehouse                Remove the stored connection warehouse.     |
   | --clear-database                 Remove the stored connection database.      |
   | --clear-schema                   Remove the stored connection schema.        |
@@ -3554,23 +3552,32 @@
   | command.                                                                     |
   +------------------------------------------------------------------------------+
   +- Usage notes ----------------------------------------------------------------+
-  | This command is not supported on Windows.                                    |
+  | A successful login creates or updates a connection in your Snowflake         |
+  | configuration file and makes it the default connection. Pass --no-default to |
+  | leave the default connection unchanged.                                      |
   |                                                                              |
-  | Login changes the default connection. The next command uses the Snowflake    |
-  | OAuth connection this command writes.                                        |
+  | If you omit the account, the command prompts for it. An account URL or the   |
+  | --host flag sets a custom account host. Without either, login uses the       |
+  | public account host and stores no host. A connection with a different host,  |
+  | or none, is a different connection.                                          |
   |                                                                              |
-  | Pass --no-default to leave the default connection unchanged.                 |
+  | New connections are named from the account, the session user, and the role   |
+  | when one is passed, for example myorg-myaccount-JDOE-SYSADMIN. Use           |
+  | --connection-name to choose another name. If that renames a saved            |
+  | connection, the command asks first. Without a terminal, it keeps the current |
+  | name.                                                                        |
   |                                                                              |
-  | Pass an account. An account URL or the --host flag sets a custom account     |
-  | host. Without either, login uses the public account host and stores no host. |
-  | A connection with a different host, or none, is a different connection.      |
+  | The role is part of the connection's identity. Omitting --role uses the      |
+  | connection with no role, and a different role creates a different            |
+  | connection.                                                                  |
   |                                                                              |
-  | A new connection is named from the account, the session user, and the role   |
-  | when one is passed, for example myorg-myaccount-JDOE-SYSADMIN.               |
-  | --connection-name chooses a different name.                                  |
+  | A role, warehouse, database, or schema you pass is checked during login and  |
+  | then stored. An omitted warehouse, database, or schema keeps its stored      |
+  | value. Use --clear-warehouse, --clear-database, or --clear-schema to remove  |
+  | one.                                                                         |
   |                                                                              |
-  | Login signs in each time, including when a session is already cached, so a   |
-  | different user can be chosen. A later command reuses that session.           |
+  | Login signs in each time, including when a session is already cached, so you |
+  | can choose a different user. Later commands reuse that session.              |
   +------------------------------------------------------------------------------+
   +- Examples -------------------------------------------------------------------+
   | Sign in and change the default connection:                                   |
@@ -3583,6 +3590,18 @@
   | snow auth login myorg-myaccount --no-default                                 |
   | Output: Wrote connection myorg-myaccount-JDOE to                             |
   | <user-home>/.snowflake/config.toml. The default connection was not changed.  |
+  |                                                                              |
+  | Sign in and name the connection:                                             |
+  | snow auth login myorg-myaccount --connection-name dev                        |
+  | Output: Wrote connection dev to <user-home>/.snowflake/config.toml and       |
+  | changed the default connection to dev.                                       |
+  |                                                                              |
+  | Sign in with a role, database, and warehouse stored in the connection:       |
+  | snow auth login myorg-myaccount --role SYSADMIN --database my_db --warehouse |
+  | my_wh                                                                        |
+  | Output: Wrote connection myorg-myaccount-JDOE-SYSADMIN to                    |
+  | <user-home>/.snowflake/config.toml and changed the default connection to     |
+  | myorg-myaccount-JDOE-SYSADMIN.                                               |
   +------------------------------------------------------------------------------+
   +- Related topics -------------------------------------------------------------+
   | • Snowflake OAuth for local applications                                     |

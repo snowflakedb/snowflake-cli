@@ -49,18 +49,16 @@ def register_login(app: SnowTyperFactory) -> None:
                 ),
             ),
             usage_notes=(
-                plain_text("This command is not supported on Windows."),
                 plain_text(
-                    "Login changes the default connection. The next command uses "
-                    "the Snowflake OAuth connection this command writes."
-                ),
-                plain_text(
-                    "Pass ",
+                    "A successful login creates or updates a connection in your "
+                    "Snowflake configuration file and makes it the default "
+                    "connection. Pass ",
                     code("--no-default"),
                     " to leave the default connection unchanged.",
                 ),
                 plain_text(
-                    "Pass an account. An account URL or the ",
+                    "If you omit the account, the command prompts for it. An "
+                    "account URL or the ",
                     code("--host"),
                     " flag sets a custom account host. Without either, login "
                     "uses the public account host and stores no host. A "
@@ -68,16 +66,37 @@ def register_login(app: SnowTyperFactory) -> None:
                     "different connection.",
                 ),
                 plain_text(
-                    "A new connection is named from the account, the session "
-                    "user, and the role when one is passed, for example "
-                    "myorg-myaccount-JDOE-SYSADMIN. ",
+                    "New connections are named from the account, the session "
+                    "user, and the role when one is passed, for example ",
+                    code("myorg-myaccount-JDOE-SYSADMIN"),
+                    ". Use ",
                     code("--connection-name"),
-                    " chooses a different name.",
+                    " to choose another name. If that renames a saved "
+                    "connection, the command asks first. Without a terminal, "
+                    "it keeps the current name.",
+                ),
+                plain_text(
+                    "The role is part of the connection's identity. Omitting ",
+                    code("--role"),
+                    " uses the connection with no role, and a different role "
+                    "creates a different connection.",
+                ),
+                plain_text(
+                    "A role, warehouse, database, or schema you pass is "
+                    "checked during login and then stored. An omitted "
+                    "warehouse, database, or schema keeps its stored value. "
+                    "Use ",
+                    code("--clear-warehouse"),
+                    ", ",
+                    code("--clear-database"),
+                    ", or ",
+                    code("--clear-schema"),
+                    " to remove one.",
                 ),
                 plain_text(
                     "Login signs in each time, including when a session is "
-                    "already cached, so a different user can be chosen. A later "
-                    "command reuses that session."
+                    "already cached, so you can choose a different user. "
+                    "Later commands reuse that session."
                 ),
             ),
             examples=(
@@ -103,6 +122,30 @@ def register_login(app: SnowTyperFactory) -> None:
                         "connection was not changed."
                     ),
                 ),
+                Example(
+                    description=plain_text("Sign in and name the connection:"),
+                    command="snow auth login myorg-myaccount --connection-name dev",
+                    output=(
+                        "Wrote connection dev to "
+                        "<user-home>/.snowflake/config.toml and changed the "
+                        "default connection to dev."
+                    ),
+                ),
+                Example(
+                    description=plain_text(
+                        "Sign in with a role, database, and warehouse stored "
+                        "in the connection:"
+                    ),
+                    command=(
+                        "snow auth login myorg-myaccount --role SYSADMIN "
+                        "--database my_db --warehouse my_wh"
+                    ),
+                    output=(
+                        "Wrote connection myorg-myaccount-JDOE-SYSADMIN to "
+                        "<user-home>/.snowflake/config.toml and changed the "
+                        "default connection to myorg-myaccount-JDOE-SYSADMIN."
+                    ),
+                ),
             ),
         ),
     )
@@ -117,9 +160,8 @@ def register_login(app: SnowTyperFactory) -> None:
             "--connection-name",
             "-n",
             help=(
-                "Name for this connection. The derived name uses the account, "
-                "the session user, and the role when one is passed. In a "
-                "terminal, a different free name asks before a rename."
+                "Name for this connection. When omitted, derived from the "
+                "account, the session user, and the role when one is passed."
             ),
             show_default=False,
         ),
@@ -127,41 +169,35 @@ def register_login(app: SnowTyperFactory) -> None:
             None,
             "--host",
             help=(
-                "Custom account host. Omitted uses the host of an account URL, "
-                "or else the public account host. A different host writes a "
-                "different connection."
+                "Custom account host. Defaults to the host of an account URL, "
+                "or else the public account host."
             ),
             show_default=False,
         ),
         role: Optional[str] = typer.Option(
             None,
             "--role",
-            help=(
-                "Connection role. A different role writes a different "
-                "connection. Omitted uses the connection with no role."
-            ),
+            help="Role for this connection.",
             show_default=False,
         ),
         warehouse: Optional[str] = OverrideableOption(
             None,
             "--warehouse",
-            help=(
-                "Connection warehouse. Omitted leaves the stored warehouse unchanged."
-            ),
+            help="Warehouse for this connection.",
             show_default=False,
             mutually_exclusive=["clear_warehouse"],
         )(),
         database: Optional[str] = OverrideableOption(
             None,
             "--database",
-            help="Connection database. Omitted leaves the stored database unchanged.",
+            help="Database for this connection.",
             show_default=False,
             mutually_exclusive=["clear_database"],
         )(),
         schema: Optional[str] = OverrideableOption(
             None,
             "--schema",
-            help="Connection schema. Omitted leaves the stored schema unchanged.",
+            help="Schema for this connection.",
             show_default=False,
             mutually_exclusive=["clear_schema"],
         )(),
@@ -194,7 +230,14 @@ def register_login(app: SnowTyperFactory) -> None:
         ),
         **options,
     ) -> CommandResult:
-        """Signs in with Snowflake OAuth for local applications and changes the default connection unless --no-default is passed."""
+        """Signs in to your Snowflake account.
+
+        This command is not supported on Windows.
+
+        It uses Snowflake OAuth for local applications to create a secure
+        connection, and makes that connection the default for further use.
+        Connections are keyed by account, user, host, and role.
+        """
         if connector_adapter.login_unsupported_on_this_platform():
             raise CliError("snow auth login is not supported on Windows.")
         if account is None:

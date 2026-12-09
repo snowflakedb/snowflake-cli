@@ -22,7 +22,9 @@ from types import SimpleNamespace
 import pytest
 import snowflake.connector
 import tomlkit
-from snowflake.cli._plugins.auth import connector_adapter
+from snowflake.cli._plugins.auth import connector_adapter, connector_oauth
+from snowflake.cli._plugins.auth.sign_in_target import SignInTarget
+from snowflake.cli.api.exceptions import CliConnectionError
 from snowflake.cli.api.feature_flags import FeatureFlag
 from snowflake.connector.auth._oauth_base import AuthByOAuthBase
 from snowflake.connector.errors import DatabaseError
@@ -305,18 +307,133 @@ def test_login_help_says_the_default_connection_changes(runner):
 
     assert result.exit_code == 0, result.output
     flat = _panel_text(result.output)
-    assert "changes the default connection" in flat
+    assert "Signs in to your Snowflake account." in flat
+    assert "This command is not supported on Windows." in flat
+    assert "Connections are keyed by account, user, host, and role." in flat
+    assert "makes that connection the default for further use" in flat
     assert "every saved local OAuth connection" not in flat
     assert "connection named for the account" not in flat
     assert "uses the public account host and stores no host" in flat
     assert "A connection with a different host, or none, is a different" in flat
-    assert "signs in each time" in flat
+    assert "Login signs in each time" in flat
+    assert "The role is part of the connection's identity." in flat
+    assert "Omitting --role uses the connection with no role" in flat
+    assert "An omitted warehouse, database, or schema keeps its stored value" in flat
+    assert "When omitted, derived from the account, the session user" in flat
     assert "--host" in result.output
     assert "--connection-name" in result.output
-    assert "A different role writes a different connection." in flat
-    assert "Omitted uses the connection with no role." in flat
+    assert "--connection-name dev" in flat
+    assert "--role SYSADMIN --database my_db --warehouse my_wh" in flat
     assert "the role when one is passed" in flat
     assert "--clear-role" not in result.output
+    # Behavior sentences live in the usage notes, not on every option.
+    assert "A different host writes a different connection." not in flat
+    assert "A different role writes a different connection." not in flat
+    assert "Omitted uses the connection with no role." not in flat
+    assert "Omitted leaves the stored" not in flat
+    assert "asks before a rename" not in flat
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "http://localhost:8001/?code=AUTH&state=STATE",
+            "http://localhost:8001/?code=***&state=***",
+        ),
+        (
+            "access_token=abc refresh_token=def client_secret=ghi",
+            "access_token=*** refresh_token=*** client_secret=***",
+        ),
+        ("CODE=UPPER", "CODE=***"),
+        ("error_code=250001 sqlstate=08001", "error_code=250001 sqlstate=08001"),
+        ("The account refused the sign-in.", "The account refused the sign-in."),
+    ],
+)
+def test_redact_oauth_parameters(text, expected):
+    assert connector_adapter.redact_oauth_parameters(text) == expected
+
+
+def test_a_failed_sign_in_message_has_no_oauth_values(runner, config_file, monkeypatch):
+    def connect(**_kwargs):
+        raise DatabaseError(
+            msg="Bad redirect http://localhost:8001/?code=AUTHCODE123&state=STATE456",
+            errno=250001,
+        )
+
+    monkeypatch.setattr(
+        "snowflake.cli._plugins.auth.connector_oauth.snowflake.connector.connect",
+        connect,
+    )
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path), ["auth", "login", "myorg-myacct"]
+            )
+
+    assert result.exit_code == 1, result.output
+    panel = _panel_text(result.output)
+    assert "code=***" in panel
+    assert "AUTHCODE123" not in result.output
+    assert "STATE456" not in result.output
+
+
+def test_a_failed_sign_in_keeps_oauth_values_out_of_the_error_chain(
+    runner, config_file, monkeypatch
+):
+    """``--format json --debug`` prints the traceback, including the cause."""
+
+    def connect(**_kwargs):
+        raise DatabaseError(
+            msg="Bad redirect http://localhost:8001/?code=AUTHCODE123&state=STATE456",
+            errno=250001,
+            sqlstate="08001",
+        )
+
+    monkeypatch.setattr(
+        "snowflake.cli._plugins.auth.connector_oauth.snowflake.connector.connect",
+        connect,
+    )
+    with config_file(_OTHER_CONNECTION) as path:
+        with _enable_auth():
+            result = runner.invoke_with_config_file(
+                str(path),
+                ["auth", "login", "myorg-myacct", "--format", "json", "--debug"],
+            )
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.output[result.output.index("{") :])
+    assert "code=***" in payload["error"]
+    assert "DatabaseError" in payload["traceback"]
+    assert "code=***" in payload["traceback"]
+    for text in (result.output, payload["traceback"]):
+        assert "AUTHCODE123" not in text
+        assert "STATE456" not in text
+
+
+def test_redacting_the_cause_keeps_what_telemetry_reads_from_it(monkeypatch):
+    def connect(**_kwargs):
+        raise DatabaseError(
+            msg="Bad redirect ?code=AUTHCODE123", errno=250001, sqlstate="08001"
+        )
+
+    monkeypatch.setattr(
+        "snowflake.cli._plugins.auth.connector_oauth.snowflake.connector.connect",
+        connect,
+    )
+
+    with pytest.raises(CliConnectionError) as raised:
+        connector_oauth.sign_in(
+            target=SignInTarget("myorg-myacct", None), application="SNOWCLI.AUTH.LOGIN"
+        )
+
+    cause = raised.value.__cause__
+    assert isinstance(cause, DatabaseError)
+    assert "AUTHCODE123" not in str(raised.value)
+    assert "AUTHCODE123" not in str(cause)
+    assert "AUTHCODE123" not in repr(cause.args)
+    assert cause.errno == 250001
+    assert cause.sqlstate == "08001"
 
 
 def test_login_prompts_for_the_account_and_nothing_else(
@@ -2985,11 +3102,12 @@ def _set_platform_and_connector(monkeypatch, *, windows: bool, connector: str) -
     ids=["with-account", "without-account"],
 )
 @pytest.mark.parametrize("silent", [[], ["--silent"]], ids=["default", "silent"])
-def test_login_is_blocked_on_windows_with_connector_4(
-    runner, config_file, monkeypatch, token_cache, args, silent
+@pytest.mark.parametrize("connector", ["4.8.1", "5.1.0"])
+def test_login_is_blocked_on_windows(
+    runner, config_file, monkeypatch, token_cache, args, silent, connector
 ):
     """AC-1, AC-3, AC-8: exit 1, a static message, nothing prompted, opened or written."""
-    _set_platform_and_connector(monkeypatch, windows=True, connector="4.8.1")
+    _set_platform_and_connector(monkeypatch, windows=True, connector=connector)
     calls = _patch_sign_in(monkeypatch, ["JDOE"])
     opened: list[str] = []
     monkeypatch.setattr(webbrowser, "open", lambda *a, **k: opened.append("open"))
@@ -3013,23 +3131,6 @@ def test_login_is_blocked_on_windows_with_connector_4(
     assert token_cache.stored == []
     assert token_cache.removed == []
     assert after == before
-
-
-def test_login_is_not_blocked_on_windows_with_connector_5(
-    runner, config_file, monkeypatch
-):
-    """AC-5."""
-    _set_platform_and_connector(monkeypatch, windows=True, connector="5.1.0")
-    calls = _patch_sign_in(monkeypatch, ["JDOE", "JDOE"])
-    with config_file(_OTHER_CONNECTION) as path:
-        with _enable_auth():
-            result = runner.invoke_with_config_file(
-                str(path), ["auth", "login", "myorg-myacct"]
-            )
-
-    assert result.exit_code == 0, result.output
-    assert _NOT_SUPPORTED_ON_WINDOWS not in _panel_text(result.output)
-    assert calls
 
 
 @pytest.mark.parametrize("connector", ["4.8.1", "5.1.0"])
@@ -3064,7 +3165,7 @@ def test_auth_list_is_not_blocked_on_windows(runner, config_file, monkeypatch):
     ("windows", "connector", "expected"),
     [
         (True, "4.8.1", True),
-        (True, "5.1.0", False),
+        (True, "5.1.0", True),
         (False, "4.8.1", False),
         (False, "5.1.0", False),
     ],
