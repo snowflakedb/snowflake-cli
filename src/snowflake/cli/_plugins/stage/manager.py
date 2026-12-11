@@ -478,10 +478,19 @@ class StageManager(SqlExecutionMixin):
     @staticmethod
     @contextmanager
     def _restrict_created_or_updated(directory: Path) -> Generator[None, None, None]:
-        """Lock down files GET just wrote. Skip neighbors and existing dirs."""
+        """Lock down files GET just wrote. Skip neighbors and existing dirs.
 
-        def _signature(path: Path) -> tuple[int, int]:
-            stat = path.stat()
+        Concurrent GETs may share ``directory``. A ``<file>.part`` written by
+        another GET can be renamed to ``<file>`` between the listing and the
+        calls on the entry, so an entry that is gone is skipped. The GET that
+        wrote the file restricts it under its final name.
+        """
+
+        def _signature(path: Path) -> tuple[int, int] | None:
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                return None
             return (stat.st_mtime_ns, stat.st_size)
 
         before = {child.name: _signature(child) for child in directory.iterdir()}
@@ -492,8 +501,15 @@ class StageManager(SqlExecutionMixin):
                 previous = before.get(child.name)
                 if previous is not None and child.is_dir():
                     continue
-                if previous != _signature(child):
+                current = _signature(child)
+                if current is None or previous == current:
+                    continue
+                try:
                     SecurePath(child).restrict_permissions()
+                except (FileNotFoundError, CliError):
+                    # icacls reports a missing path as a CliError.
+                    if child.exists():
+                        raise
 
     def get(
         self, stage_path: str, dest_path: Path, parallel: int = 4
