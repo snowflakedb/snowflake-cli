@@ -21,6 +21,7 @@
 ## New additions
 
 ## Fixes and improvements
+* `snow stage copy --recursive` and `snow git copy` no longer fail at random with `[Errno 2] No such file or directory: '<file>.part'` when several downloads write into the same local directory at once.
 
 
 # v3.36.0
