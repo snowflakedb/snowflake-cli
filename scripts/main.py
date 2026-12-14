@@ -14,8 +14,6 @@
 
 from pathlib import Path
 
-from typer import Argument, Typer
-
 EMPTY_RELEASE_NOTES = """\
 # Unreleased version
 ## Backward incompatibility
@@ -58,6 +56,8 @@ def rewrite_release_notes(current_content: list[str], new_version: str) -> list[
 
 
 def main():
+    from typer import Argument, Typer
+
     app = Typer(help="Snowflake CLI dev tool")
 
     @app.command(hidden=True)

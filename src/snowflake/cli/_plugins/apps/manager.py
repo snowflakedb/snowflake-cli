@@ -257,6 +257,11 @@ if TYPE_CHECKING:
         SnowflakeAppEntityModel,
     )
 import yaml
+from snowflake.cli._plugins.apps.deploy_role import (
+    DeployRoleRequest,
+    check_deploy_role,
+    other_owners_warning,
+)
 from snowflake.cli._plugins.apps.events import (
     DEFAULT_EVENT_TABLE_INLINE_LIMIT,
     EVENT_TABLE_FUNCTION,
@@ -1156,24 +1161,42 @@ class SnowflakeAppManager(SqlExecutionMixin):
         return None
 
     def database_exists(self, database: str) -> bool:
-        """Return True if *database* exists and is visible to the current role."""
-        from snowflake.cli.api.project.util import to_string_literal
+        """Return True if *database* exists and is visible to the current role.
 
-        cursor = self.execute_query(
-            f"SHOW DATABASES LIKE {to_string_literal(database)}",
-            cursor_class=DictCursor,
-        )
+        Raises ``CliError`` when Snowflake rejects the lookup.
+        """
+        try:
+            cursor = self.execute_query(
+                f"SHOW DATABASES LIKE {identifier_to_show_like_pattern(database)}",
+                cursor_class=DictCursor,
+            )
+        except ProgrammingError as err:
+            raise CliError(
+                f"Could not check whether database '{database}' exists: "
+                f"{err.msg.rstrip('.')}. Check the database name and that the "
+                "current role can see it."
+            ) from err
         return cursor.fetchone() is not None
 
     def schema_exists(self, database: str, schema: str) -> bool:
-        """Return True if *schema* exists in *database*."""
-        from snowflake.cli.api.project.util import to_string_literal
+        """Return True if *schema* exists in *database*.
 
-        cursor = self.execute_query(
-            f"SHOW SCHEMAS LIKE {to_string_literal(schema)}"
-            f" IN DATABASE IDENTIFIER({to_string_literal(database)})",
-            cursor_class=DictCursor,
-        )
+        Names that are not valid unquoted identifiers (for example
+        ``my-db``) are quoted, the same way ``artifact_repo_exists`` builds
+        its lookup. Raises ``CliError`` when Snowflake rejects the lookup.
+        """
+        try:
+            cursor = self.execute_query(
+                f"SHOW SCHEMAS LIKE {identifier_to_show_like_pattern(schema)}"
+                f" IN DATABASE {to_identifier(database)}",
+                cursor_class=DictCursor,
+            )
+        except ProgrammingError as err:
+            raise CliError(
+                f"Could not check whether schema '{database}.{schema}' exists: "
+                f"{err.msg.rstrip('.')}. Check the database and schema names and "
+                "that the current role can see them."
+            ) from err
         return cursor.fetchone() is not None
 
     def create_schema_if_not_exists(self, database: str, schema: str) -> None:
@@ -1183,7 +1206,7 @@ class SnowflakeAppManager(SqlExecutionMixin):
         when the schema exists. If that statement is not permitted, verify that
         the schema is already visible before surfacing the original error.
         """
-        schema_fqn = FQN(database=None, schema=database, name=schema)
+        schema_fqn = app_fqn(database=None, schema=database, name=schema)
         try:
             self.execute_query(
                 f"CREATE SCHEMA IF NOT EXISTS {schema_fqn.sql_identifier}"
@@ -1192,7 +1215,7 @@ class SnowflakeAppManager(SqlExecutionMixin):
             try:
                 if self.schema_exists(database, schema):
                     return
-            except ProgrammingError:
+            except CliError:
                 pass
             raise create_error
 
@@ -1366,6 +1389,64 @@ class SnowflakeAppManager(SqlExecutionMixin):
         )
         unqualified = unquote_identifier(service_fqn.name).upper()
         return any(row["name"].upper() == unqualified for row in cursor)
+
+    def ensure_deploy_role(self, request: DeployRoleRequest) -> Optional[str]:
+        """Report the role this deploy runs as, and refuse one not requested.
+
+        Returns the role, or ``None`` when it cannot be resolved, in which case
+        nothing is checked.
+        """
+        role = self.current_role()
+        if not role:
+            return None
+        check_deploy_role(role, request)
+        cli_console.step(f"Deploying as role {sanitize_for_terminal(role)}.")
+        return role
+
+    def warn_about_objects_owned_by_other_roles(
+        self, role: Optional[str], *, service_fqn: FQN, artifact_repo_fqn: FQN
+    ) -> None:
+        """Warn when the deploy updates existing objects that *role* does not own."""
+        if not role:
+            return
+        owners = [
+            (
+                "application service",
+                service_fqn,
+                self.object_owner("APPLICATION SERVICES", service_fqn),
+            ),
+            (
+                "artifact repository",
+                artifact_repo_fqn,
+                self.object_owner("ARTIFACT REPOSITORIES", artifact_repo_fqn),
+            ),
+        ]
+        if message := other_owners_warning(role, owners):
+            cli_console.warning(message)
+
+    def object_owner(self, objects: str, fqn: FQN) -> Optional[str]:
+        """Return the owner ``SHOW <objects>`` reports for *fqn*, or ``None``.
+
+        ``None`` also covers an object the role cannot see and a failed ``SHOW``.
+        """
+        if not fqn.database or not fqn.schema:
+            return None
+        database = to_identifier(fqn.database)
+        schema = to_identifier(fqn.schema)
+        try:
+            cursor = self.execute_query(
+                f"SHOW {objects} LIKE {identifier_to_show_like_pattern(fqn.name)}"
+                f" IN SCHEMA {database}.{schema}",
+                cursor_class=DictCursor,
+            )
+        except ProgrammingError:
+            log.debug("Could not look up the owner of %s.", fqn, exc_info=True)
+            return None
+        unqualified = unquote_identifier(fqn.name).upper()
+        for row in cursor:
+            if row["name"].upper() == unqualified:
+                return row.get("owner") or None
+        return None
 
     def drop_app_service_if_exists(self, service_fqn: FQN) -> None:
         """Drop an application service if it exists."""
@@ -2702,6 +2783,67 @@ class SnowflakeAppManager(SqlExecutionMixin):
             parts.append(f"COMPUTE_RESOURCE = {compute_resource}")
         parts.append(f"SPECIFICATION = $$\n{specification}$$")
         self.execute_query("\n".join(parts))
+
+    def list_package_versions(
+        self, artifact_repo_fqn: str, package_name: str
+    ) -> List[Dict[str, Any]]:
+        """List published versions of one package in an artifact repository.
+
+        Runs ``SHOW VERSIONS IN ARTIFACT REPOSITORY ... FOR PACKAGE ...``.
+        Column names are lower-cased. ``version`` is the version name and
+        ``created_on`` is when that version was published.
+
+        ``artifact_repo_fqn`` is an identifier already produced by
+        :func:`app_fqn` (the same form other artifact-repository statements
+        use). ``package_name`` is escaped as an identifier.
+        """
+        from snowflake.cli.api.project.util import to_identifier
+
+        cursor = self.execute_query(
+            "SHOW VERSIONS IN ARTIFACT REPOSITORY "
+            f"{artifact_repo_fqn} FOR PACKAGE {to_identifier(package_name)}",
+            cursor_class=DictCursor,
+        )
+        return [{k.lower(): v for k, v in row.items()} for row in cursor]
+
+    def get_version_build_job(
+        self, artifact_repo_fqn: str, package_name: str, version: str
+    ) -> Optional[str]:
+        """Return the build job that published one package version.
+
+        ``SYSTEM$GET_APPLICATION_ARTIFACT_REPOSITORY_VERSION_BUILD_JOB`` maps
+        a version to the job that produced it. The result may be a job name
+        or a JSON object with ``jobServiceName``. ``None`` means the function
+        returned nothing.
+        """
+        from snowflake.cli.api.project.util import to_string_literal
+
+        cursor = self.execute_query(
+            "SELECT SYSTEM$GET_APPLICATION_ARTIFACT_REPOSITORY_VERSION_BUILD_JOB("
+            f"{to_string_literal(artifact_repo_fqn)}, "
+            f"{to_string_literal(package_name)}, "
+            f"{to_string_literal(version)})"
+        )
+        row = cursor.fetchone()
+        if not row or row[0] is None:
+            return None
+        value = row[0]
+        if isinstance(value, dict):
+            job = value.get("jobServiceName") or value.get("job_service_name")
+            return str(job) if job else None
+        if isinstance(value, str):
+            text = value.strip()
+            if text.startswith("{"):
+                try:
+                    parsed = json.loads(text)
+                except json.JSONDecodeError:
+                    return text or None
+                if isinstance(parsed, dict):
+                    job = parsed.get("jobServiceName") or parsed.get("job_service_name")
+                    if job:
+                        return str(job)
+            return text or None
+        return str(value)
 
     def describe_app_service(self, service_fqn: FQN) -> Dict[str, Any]:
         """Run ``DESCRIBE APPLICATION SERVICE`` and return a case-insensitive

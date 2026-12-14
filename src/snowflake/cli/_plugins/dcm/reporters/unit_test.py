@@ -19,6 +19,7 @@ from typing import Any, Dict, Iterator, List, Optional
 from rich.table import Table
 from rich.text import Text
 from snowflake.cli._plugins.dcm import styles
+from snowflake.cli._plugins.dcm.glyphs import tree_leaf
 from snowflake.cli._plugins.dcm.reporters.base import Reporter, cli_console
 from snowflake.cli.api.exceptions import CliError
 from snowflake.cli.api.sanitizers import sanitize_for_terminal
@@ -73,7 +74,6 @@ class UnitTestScriptRow:
 
 class UnitTestReporter(Reporter[UnitTestScriptRow]):
     _DATA_KEY = "scripts"
-    _DETAIL_MARKER = "  └─ "
 
     @dataclass
     class Summary:
@@ -139,14 +139,14 @@ class UnitTestReporter(Reporter[UnitTestScriptRow]):
             elif row.status == UnitTestScriptStatus.PASS and row.output:
                 self._print_detail(row.output)
 
-    @classmethod
-    def _print_detail(cls, text: str) -> None:
+    @staticmethod
+    def _print_detail(text: str) -> None:
         # A two-column grid lets rich wrap long lines at the console width while
         # keeping every line aligned with the text after the marker.
         grid = Table.grid()
         grid.add_column(no_wrap=True)
         grid.add_column(overflow="fold")
-        grid.add_row(cls._DETAIL_MARKER, Text(text))
+        grid.add_row(f"  {tree_leaf()} ", Text(text))
         cli_console.renderable(grid, soft_wrap=False)
 
     def _generate_summary_renderables(self) -> List[Text]:

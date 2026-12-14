@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -1020,6 +1021,24 @@ class TestDBTDeploy:
         assert "must not contain control characters" in result.output
         mock_deploy.assert_not_called()
 
+    @pytest.mark.parametrize("bad_value", ["dev\nprod", "dev\tprod", "dev\x00"])
+    def test_deploy_default_target_rejects_control_chars(
+        self, runner, dbt_project_path, mock_deploy, bad_value
+    ):
+        result = runner.invoke(
+            [
+                "dbt",
+                "deploy",
+                "TEST_PIPELINE",
+                f"--source={dbt_project_path}",
+                f"--default-target={bad_value}",
+            ]
+        )
+
+        assert result.exit_code != 0, result.output
+        assert "--default-target must not contain control characters" in result.output
+        mock_deploy.assert_not_called()
+
     def test_deploy_with_invalid_dbt_version_returns_exit_code_2(
         self, runner, dbt_project_path
     ):
@@ -1097,6 +1116,17 @@ class TestDBTExecute:
                 ],
                 "EXECUTE DBT PROJECT pipeline_name args='compile --format=TXT -v -h --debug --info --config-file=/'",
                 id="with-dbt-conflicting-options",
+            ),
+            pytest.param(
+                [
+                    "dbt",
+                    "execute",
+                    "pipeline_name",
+                    "compile",
+                    "--format=json",
+                ],
+                "EXECUTE DBT PROJECT pipeline_name args='compile --format=json'",
+                id="with-dbt-format-json-passthrough",
             ),
             pytest.param(
                 [
@@ -1259,6 +1289,137 @@ class TestDBTExecute:
         assert result.exit_code == 0, result.output
         assert mock_connect.mocked_ctx.kwargs[0]["_exec_async"] is False
         assert mock_connect.mocked_ctx.get_query() == expected_query
+
+    def test_dbt_passthrough_format_json_does_not_hijack_cli_output(
+        self, mock_connect, mock_cursor, runner, monkeypatch
+    ):
+        cursor = mock_cursor(
+            rows=[(True, "very detailed logs")],
+            columns=[RESULT_COLUMN_NAME, OUTPUT_COLUMN_NAME],
+        )
+        mock_connect.mocked_ctx.cs = cursor
+        argv = [
+            "snow",
+            "dbt",
+            "execute",
+            "pipeline_name",
+            "compile",
+            "--format=json",
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+
+        result = runner.invoke(argv[1:])
+
+        assert result.exit_code == 0, result.output
+        assert result.output.strip() == "very detailed logs"
+        assert (
+            mock_connect.mocked_ctx.get_query()
+            == "EXECUTE DBT PROJECT pipeline_name args='compile --format=json'"
+        )
+
+    def test_dbt_typoed_option_does_not_use_passthrough_format(
+        self, runner, monkeypatch
+    ):
+        argv = [
+            "snow",
+            "dbt",
+            "execute",
+            "--format",
+            "table",
+            "--dbt-versoin",
+            "1.7",
+            "pipeline_name",
+            "compile",
+            "--format=json",
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+
+        result = runner.invoke(argv[1:])
+
+        assert result.exit_code != 0
+        assert "dbt-versoin" in result.output
+        assert '"type"' not in result.output
+        assert "NoSuchOption" not in result.output
+
+    def test_dbt_typoed_option_does_not_use_lone_passthrough_format(
+        self, runner, monkeypatch
+    ):
+        argv = [
+            "snow",
+            "dbt",
+            "execute",
+            "--dbt-versoin",
+            "1.7",
+            "pipeline_name",
+            "compile",
+            "--format=json",
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+
+        result = runner.invoke(argv[1:])
+
+        assert result.exit_code != 0
+        assert "dbt-versoin" in result.output
+        assert '"type"' not in result.output
+        assert "NoSuchOption" not in result.output
+
+    def test_dbt_passthrough_format_json_does_not_hijack_error_output(
+        self, mock_connect, mock_cursor, runner, monkeypatch
+    ):
+        cursor = mock_cursor(
+            rows=[(False, "1 of 4 FAIL 1 not_null_my_first_dbt_model_id")],
+            columns=[RESULT_COLUMN_NAME, OUTPUT_COLUMN_NAME],
+        )
+        mock_connect.mocked_ctx.cs = cursor
+        argv = [
+            "snow",
+            "dbt",
+            "execute",
+            "--format",
+            "table",
+            "pipeline_name",
+            "compile",
+            "--format=json",
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+
+        result = runner.invoke(argv[1:])
+
+        assert result.exit_code == 1, result.output
+        assert "1 of 4 FAIL 1 not_null_my_first_dbt_model_id" in result.output
+        assert '"type"' not in result.output
+        assert (
+            mock_connect.mocked_ctx.get_query()
+            == "EXECUTE DBT PROJECT pipeline_name args='compile --format=json'"
+        )
+
+    def test_dbt_cli_format_json_still_structures_error_with_passthrough_format(
+        self, mock_connect, mock_cursor, runner, monkeypatch
+    ):
+        cursor = mock_cursor(
+            rows=[(False, "1 of 4 FAIL 1 not_null_my_first_dbt_model_id")],
+            columns=[RESULT_COLUMN_NAME, OUTPUT_COLUMN_NAME],
+        )
+        mock_connect.mocked_ctx.cs = cursor
+        argv = [
+            "snow",
+            "dbt",
+            "execute",
+            "--format",
+            "JSON",
+            "pipeline_name",
+            "compile",
+            "--format=csv",
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+
+        result = runner.invoke(argv[1:])
+
+        assert result.exit_code == 1, result.output
+        payload = json.loads(result.output)
+        assert payload["type"] == "CliError"
+        assert "1 of 4 FAIL" in payload["error"]
+        assert "Error ---" not in result.output
 
     def test_execute_async(self, mock_connect, runner):
         result = runner.invoke(
@@ -1990,6 +2151,127 @@ class TestDBTExecute:
             mock_connect.mocked_ctx.get_query()
             == f"EXECUTE DBT PROJECT pipeline_name {expected_clause}args='run'"
         )
+
+    @pytest.mark.parametrize(
+        "eai_args,expected_clause",
+        [
+            pytest.param(
+                ["--external-access-integration", "dbt_ext_access"],
+                "EXTERNAL_ACCESS_INTEGRATIONS=(dbt_ext_access)",
+                id="single",
+            ),
+            pytest.param(
+                [
+                    "--external-access-integration",
+                    "dbthub_eai",
+                    "--external-access-integration",
+                    "github_eai",
+                ],
+                "EXTERNAL_ACCESS_INTEGRATIONS=(dbthub_eai, github_eai)",
+                id="repeated",
+            ),
+            pytest.param(
+                ["--external-access-integration", '"My Integration"'],
+                'EXTERNAL_ACCESS_INTEGRATIONS=("My Integration")',
+                id="quoted",
+            ),
+        ],
+    )
+    def test_dbt_execute_external_access_integration(
+        self, mock_connect, mock_cursor, runner, eai_args, expected_clause
+    ):
+        cursor = mock_cursor(
+            rows=[(True, "very detailed logs")],
+            columns=[RESULT_COLUMN_NAME, OUTPUT_COLUMN_NAME],
+        )
+        mock_connect.mocked_ctx.cs = cursor
+
+        result = runner.invoke(["dbt", "execute", *eai_args, "pipeline_name", "deps"])
+
+        assert result.exit_code == 0, result.output
+        assert (
+            mock_connect.mocked_ctx.get_query()
+            == f"EXECUTE DBT PROJECT pipeline_name {expected_clause} args='deps'"
+        )
+
+    def test_dbt_execute_external_access_integration_with_other_clauses(
+        self, mock_connect, mock_cursor, runner
+    ):
+        cursor = mock_cursor(
+            rows=[(True, "very detailed logs")],
+            columns=[RESULT_COLUMN_NAME, OUTPUT_COLUMN_NAME],
+        )
+        mock_connect.mocked_ctx.cs = cursor
+
+        result = runner.invoke(
+            [
+                "dbt",
+                "execute",
+                "--external-access-integration",
+                "dbt_ext_access",
+                "--dbt-version=1.10.15",
+                "--env",
+                "prod",
+                "--writeback",
+                "pipeline_name",
+                "deps",
+            ]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert mock_connect.mocked_ctx.get_query() == (
+            "EXECUTE DBT PROJECT pipeline_name dbt_version='1.10.15' "
+            "EXTERNAL_ACCESS_INTEGRATIONS=(dbt_ext_access) "
+            "ENVIRONMENT='prod' WRITEBACK=TRUE args='deps'"
+        )
+
+    def test_dbt_execute_external_access_integration_async(self, mock_connect, runner):
+        result = runner.invoke(
+            [
+                "dbt",
+                "execute",
+                "--run-async",
+                "--external-access-integration",
+                "dbt_ext_access",
+                "pipeline_name",
+                "deps",
+            ]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert mock_connect.mocked_ctx.kwargs[0]["_exec_async"] is True
+        assert (
+            mock_connect.mocked_ctx.get_query() == "EXECUTE DBT PROJECT pipeline_name "
+            "EXTERNAL_ACCESS_INTEGRATIONS=(dbt_ext_access) args='deps'"
+        )
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        [
+            pytest.param("eai) WRITEBACK=TRUE --", id="sql-injection"),
+            pytest.param("my eai", id="unquoted-space"),
+            pytest.param('"unterminated', id="unterminated-quote"),
+            pytest.param("", id="empty"),
+        ],
+    )
+    def test_dbt_execute_external_access_integration_invalid_input(
+        self, mock_connect, runner, bad_value
+    ):
+        result = runner.invoke(
+            [
+                "dbt",
+                "execute",
+                "--external-access-integration",
+                bad_value,
+                "pipeline_name",
+                "deps",
+            ]
+        )
+
+        assert result.exit_code != 0, result.output
+        assert "Invalid --external-access-integration value" in result.output
+        # Validation runs in the option callback, before any SQL is built.
+        assert mock_connect.mocked_ctx.get_query() == ""
 
     def test_dbt_execute_env_vars_async(self, mock_connect, runner):
         result = runner.invoke(

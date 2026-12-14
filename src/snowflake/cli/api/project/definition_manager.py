@@ -17,7 +17,7 @@ from __future__ import annotations
 import functools
 import os
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Union
 
 from snowflake.cli.api.project.definition import ProjectProperties, load_project
 from snowflake.cli.api.project.schemas.project_definition import (
@@ -59,6 +59,9 @@ class DefinitionManager:
         # Text encoding used to read snowflake.yml. ``None`` falls back to the
         # cli.encoding.file_io setting / platform default.
         self._encoding = encoding
+        # Remember a failed load so we do not try the same broken file again.
+        # Rendered and raw are different loads, so they get separate slots.
+        self._loads: Dict[bool, Union[ProjectProperties, Exception]] = {}
 
     @functools.cached_property
     def has_definition_file(self):
@@ -128,19 +131,32 @@ class DefinitionManager:
             DefinitionManager.USER_DEFINITION_FILENAME, project_path
         )
 
-    @functools.cached_property
-    def _project_properties(self) -> ProjectProperties:
-        return load_project(
-            self.project_config_paths,
-            self._context_overrides,
-            encoding=self._encoding,
-        )
+    def _load(self, *, render_templates: bool) -> ProjectProperties:
+        if render_templates in self._loads:
+            cached = self._loads[render_templates]
+            if isinstance(cached, Exception):
+                raise cached
+            return cached
+        try:
+            result = load_project(
+                self.project_config_paths,
+                self._context_overrides if render_templates else {},
+                render_templates,
+                encoding=self._encoding,
+            )
+        except Exception as exc:
+            self._loads[render_templates] = exc
+            raise
+        self._loads[render_templates] = result
+        return result
 
-    @functools.cached_property
+    @property
+    def _project_properties(self) -> ProjectProperties:
+        return self._load(render_templates=True)
+
+    @property
     def _raw_project_data(self) -> ProjectProperties:
-        return load_project(
-            self.project_config_paths, {}, False, encoding=self._encoding
-        )
+        return self._load(render_templates=False)
 
     @functools.cached_property
     def project_definition(self) -> ProjectDefinitionV1:

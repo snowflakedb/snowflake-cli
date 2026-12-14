@@ -121,6 +121,14 @@ def reset_global_context_and_setup_config_and_logging_levels(
             "SNOWSQL_CONNECTIONS_"
         ):
             monkeypatch.delenv(key, raising=False)
+    # An ambient structured format would turn TABLE-format assertions into
+    # JSON/CSV. Tests that need the variable set it themselves.
+    monkeypatch.delenv("SNOWFLAKE_CLI_OUTPUT_FORMAT", raising=False)
+    # Ambient colour settings (some CI and cloud shells export NO_COLOR=1 and
+    # FORCE_COLOR=0) make Rich drop colour codes and live progress output, which
+    # breaks tests that assert on them. Tests that need them set them themselves.
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
 
     with fork_cli_context():
         connection_cache = OpenConnectionCache()
@@ -246,6 +254,14 @@ class SnowCLIRunner(CliRunner):
 
     def super_invoke(self, *a, **kw):
         return super().invoke(self.app, [*a[0]], **kw)
+
+    def invoke_via_typer(self, *a, config_file: str | None = None) -> None:
+        """``invoke`` skips early app startup; use this to exercise it."""
+        path = self.test_snowcli_config if config_file is None else config_file
+        args = ["--config-file", str(path), *a[0]]
+        with pytest.raises(SystemExit) as caught:
+            self.app(args)
+        assert caught.value.code in (0, None)
 
 
 @pytest.fixture

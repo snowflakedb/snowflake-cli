@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any, Callable, Generator, List, Literal, Sequence, Tuple
 from urllib.request import HTTPRedirectHandler, build_opener
 
-from jinja2 import UndefinedError
+from jinja2 import TemplateError
+from snowflake.cli._plugins.sql.inline_dcm import split_sql_statements
 from snowflake.cli._plugins.sql.repl_commands import (
     ReplCommand,
     UnknownCommandError,
@@ -321,6 +322,10 @@ def _canonical_source_path(parsed: ParsedStatement) -> str:
 RecursiveStatementReader = Generator[ParsedStatement, Any, Any]
 
 
+def _template_rendering_error(error: TemplateError) -> str:
+    return f"SQL template rendering error: {error}"
+
+
 def parse_statement(
     source: str,
     operators: OperatorFunctions,
@@ -340,9 +345,10 @@ def parse_statement(
         statement = source
         for operator in operators:
             statement = operator(statement)
-    except UndefinedError as e:
-        error_msg = f"SQL template rendering error: {e}"
-        return ParsedStatement(source, StatementType.UNKNOWN, source, error_msg)
+    except TemplateError as e:
+        return ParsedStatement(
+            source, StatementType.UNKNOWN, source, _template_rendering_error(e)
+        )
 
     split_result = COMMAND_PATTERN.split(statement, maxsplit=1)
     split_result = [p.strip() for p in split_result]
@@ -459,23 +465,28 @@ def recursive_statement_reader(
                     continue
 
                 seen_files.append(identity)
+                try:
+                    content = parsed_source.statement.read()
+                    if pre_render:
+                        try:
+                            content = pre_render(content)
+                        except TemplateError as e:
+                            parsed_source.error = _template_rendering_error(e)
+                            yield parsed_source
+                            continue
 
-                content = parsed_source.statement.read()
-                if pre_render:
-                    content = pre_render(content)
-
-                yield from recursive_statement_reader(
-                    split_statements(io.StringIO(content), remove_comments),
-                    seen_files,
-                    operators,
-                    remove_comments,
-                    pre_render,
-                    disable_url_sources,
-                    depth=depth + 1,
-                    include_count=include_count,
-                )
-
-                seen_files.pop()
+                    yield from recursive_statement_reader(
+                        split_sql_statements(content, remove_comments),
+                        seen_files,
+                        operators,
+                        remove_comments,
+                        pre_render,
+                        disable_url_sources,
+                        depth=depth + 1,
+                        include_count=include_count,
+                    )
+                finally:
+                    seen_files.pop()
 
             case ParsedStatement(StatementType.URL, error) if error:
                 yield parsed_source
@@ -508,8 +519,17 @@ def files_reader(
             )
             continue
         if pre_render:
-            content = pre_render(content)
-        stmts = split_statements(io.StringIO(content), remove_comments)
+            try:
+                content = pre_render(content)
+            except TemplateError as e:
+                yield ParsedStatement(
+                    "",
+                    StatementType.FILE,
+                    path.as_posix(),
+                    _template_rendering_error(e),
+                )
+                continue
+        stmts = split_sql_statements(content, remove_comments)
         # per -f file; include budget is not shared across paths
         yield from recursive_statement_reader(
             stmts,
@@ -535,10 +555,21 @@ def query_reader(
     # when the line starts with a command:
     # '!queries amount=3; select 3;'
     # it is treated as a single statement
+    # Inline DCM (BEGIN ... END) is kept whole by split_sql_statements.
+    # Do not teach split_statements about that block.
     content = source
     if pre_render:
-        content = pre_render(content)
-    stmts = split_statements(io.StringIO(content), remove_comments)
+        try:
+            content = pre_render(content)
+        except TemplateError as e:
+            yield ParsedStatement(
+                source,
+                StatementType.UNKNOWN,
+                source,
+                _template_rendering_error(e),
+            )
+            return
+    stmts = split_sql_statements(content, remove_comments)
     yield from recursive_statement_reader(
         stmts, [], operators, remove_comments, pre_render, disable_url_sources
     )

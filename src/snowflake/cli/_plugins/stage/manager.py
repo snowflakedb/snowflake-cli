@@ -34,24 +34,33 @@ from typing import Dict, Generator, List, Optional, Union
 
 from click import UsageError
 from snowflake.cli._plugins.snowpark.package_utils import parse_requirements
+from snowflake.cli.api.cli_global_context import get_cli_context
 from snowflake.cli.api.commands.common import (
     OnErrorType,
     Variable,
 )
 from snowflake.cli.api.config import get_config_value
 from snowflake.cli.api.console import cli_console
+from snowflake.cli.api.errno import (
+    DOES_NOT_EXIST_OR_CANNOT_BE_PERFORMED,
+    INSUFFICIENT_PRIVILEGES,
+)
 from snowflake.cli.api.exceptions import CliError
 from snowflake.cli.api.identifiers import FQN
 from snowflake.cli.api.project.util import (
     VALID_IDENTIFIER_REGEX,
+    identifier_to_show_like_pattern,
     is_valid_quoted_identifier,
     is_valid_string_literal,
+    to_identifier,
     to_string_literal,
+    unquote_identifier,
 )
 from snowflake.cli.api.sanitizers import sanitize_for_terminal
 from snowflake.cli.api.secure_path import SecurePath
 from snowflake.cli.api.sql_execution import SqlExecutionMixin
 from snowflake.cli.api.stage_path import StagePath
+from snowflake.cli.api.utils.cursor import find_first_row
 from snowflake.cli.api.utils.path_utils import path_resolver, resolve_without_follow
 from snowflake.connector import DictCursor, ProgrammingError
 from snowflake.connector.cursor import SnowflakeCursor
@@ -842,6 +851,47 @@ class StageManager(SqlExecutionMixin):
             stage_path = self.build_path(stage_name) / path
             return self.execute_query(f"remove {stage_path.path_for_sql()}")
 
+    def stage_exists(self, fqn: FQN) -> bool:
+        """Return True when ``SHOW STAGES`` can see a stage named ``fqn``.
+
+        ``CREATE STAGE IF NOT EXISTS`` requires ``CREATE STAGE`` on the schema
+        even when the stage is already there. Callers that only have
+        ``USAGE``, ``READ``, and ``WRITE`` on a pre-provisioned stage skip
+        create when this returns True. A missing schema or a hidden stage
+        returns False so the caller still attempts create.
+
+        ``SHOW STAGES LIKE`` is case-insensitive. Quoted stage names are not,
+        so a returned row counts only when its ``name`` equals the unquoted
+        identifier exactly.
+        """
+        pattern = identifier_to_show_like_pattern(fqn.name)
+        if fqn.database and fqn.schema:
+            in_clause = (
+                f" in schema {to_identifier(fqn.database)}.{to_identifier(fqn.schema)}"
+            )
+        elif fqn.schema:
+            in_clause = f" in schema {to_identifier(fqn.schema)}"
+        elif fqn.database:
+            in_clause = f" in database {to_identifier(fqn.database)}"
+        else:
+            in_clause = ""
+        try:
+            result = self.execute_query(
+                f"show stages like {pattern}{in_clause}",
+                cursor_class=DictCursor,
+            )
+        except ProgrammingError as err:
+            if err.errno in (
+                DOES_NOT_EXIST_OR_CANNOT_BE_PERFORMED,
+                INSUFFICIENT_PRIVILEGES,
+            ):
+                return False
+            raise
+        expected_name = unquote_identifier(fqn.name)
+        return (
+            find_first_row(result, lambda row: row["name"] == expected_name) is not None
+        )
+
     def create(
         self,
         fqn: FQN,
@@ -889,79 +939,89 @@ class StageManager(SqlExecutionMixin):
         variables: Optional[List[str]] = None,
         requires_temporary_stage: bool = False,
     ):
-        if requires_temporary_stage:
-            (
-                stage_path_parts,
-                original_path_parts,
-            ) = self._create_temporary_copy_of_stage(stage_path_str)
-            stage_path = StagePath.from_stage_str(
-                stage_path_parts.get_standard_stage_path()
-            )
-        else:
-            stage_path_parts = self.stage_path_parts_from_str(stage_path_str)
-            stage_path = self.build_path(stage_path_str)
+        metrics = get_cli_context().metrics
 
-        all_files_list = self._get_files_list_from_stage(stage_path.root_path())
-        if not all_files_list:
-            raise CliError(f"No files found on stage '{stage_path}'")
+        with metrics.span("cmd.stage.execute.resolve"):
+            if requires_temporary_stage:
+                with metrics.span("cmd.stage.execute.resolve.temp_stage"):
+                    (
+                        stage_path_parts,
+                        original_path_parts,
+                    ) = self._create_temporary_copy_of_stage(stage_path_str)
+                    stage_path = StagePath.from_stage_str(
+                        stage_path_parts.get_standard_stage_path()
+                    )
+            else:
+                stage_path_parts = self.stage_path_parts_from_str(stage_path_str)
+                stage_path = self.build_path(stage_path_str)
 
-        all_files_with_stage_name_prefix = [
-            stage_path_parts.get_directory(file) for file in all_files_list
-        ]
+            with metrics.span("cmd.stage.execute.resolve.list"):
+                all_files_list = self._get_files_list_from_stage(stage_path.root_path())
+                if not all_files_list:
+                    raise CliError(f"No files found on stage '{stage_path}'")
 
-        # filter files from stage if match stage_path pattern
-        filtered_file_list = self._filter_files_list(
-            stage_path_parts, all_files_with_stage_name_prefix
-        )
+                all_files_with_stage_name_prefix = [
+                    stage_path_parts.get_directory(file) for file in all_files_list
+                ]
 
-        if not filtered_file_list:
-            raise CliError(f"No files matched pattern '{stage_path}'")
+                # filter files from stage if match stage_path pattern
+                filtered_file_list = self._filter_files_list(
+                    stage_path_parts, all_files_with_stage_name_prefix
+                )
 
-        # sort filtered files in alphabetical order with directories at the end
-        sorted_file_path_list = sorted(
-            filtered_file_list, key=lambda f: (path.dirname(f), path.basename(f))
-        )
+                if not filtered_file_list:
+                    raise CliError(f"No files matched pattern '{stage_path}'")
 
-        from snowflake.cli.api.config_ng import get_merged_variables
+                # sort filtered files in alphabetical order with directories at the end
+                sorted_file_path_list = sorted(
+                    filtered_file_list,
+                    key=lambda f: (path.dirname(f), path.basename(f)),
+                )
 
-        # Get merged variables from SnowSQL config and CLI -D parameters
-        merged_vars_dict = get_merged_variables(variables)
-        # Convert dict back to List[Variable] for compatibility with existing methods
-        parsed_variables = [Variable(k, v) for k, v in merged_vars_dict.items()]
-        sql_variables = self.parse_execute_variables(parsed_variables)
-        python_variables = self._parse_python_variables(parsed_variables)
+        with metrics.span("cmd.stage.execute.validate"):
+            from snowflake.cli.api.config_ng import get_merged_variables
+
+            # Get merged variables from SnowSQL config and CLI -D parameters
+            merged_vars_dict = get_merged_variables(variables)
+            # Convert dict back to List[Variable] for compatibility with existing methods
+            parsed_variables = [Variable(k, v) for k, v in merged_vars_dict.items()]
+            sql_variables = self.parse_execute_variables(parsed_variables)
+            python_variables = self._parse_python_variables(parsed_variables)
+
         results = []
 
         if any(file.endswith(".py") for file in sorted_file_path_list):
-            self._python_exe_procedure = self._bootstrap_snowpark_execution_environment(
-                stage_path
-            )
-
-        for file_path in sorted_file_path_list:
-            file_stage_path = stage_path_parts.add_stage_prefix(file_path)
-
-            # For better reporting push down the information about original
-            # path if execution happens from temporary stage
-            if requires_temporary_stage:
-                original_path = original_path_parts.add_stage_prefix(file_path)
-            else:
-                original_path = file_stage_path
-
-            if file_path.endswith(".py"):
-                result = self._execute_python(
-                    file_stage_path=file_stage_path,
-                    on_error=on_error,
-                    variables=python_variables,
-                    original_file=original_path,
+            with metrics.span("cmd.stage.execute.provision"):
+                self._python_exe_procedure = (
+                    self._bootstrap_snowpark_execution_environment(stage_path)
                 )
-            else:
-                result = self._call_execute_immediate(
-                    file_stage_path=file_stage_path,
-                    variables=sql_variables,
-                    on_error=on_error,
-                    original_file=original_path,
-                )
-            results.append(result)
+
+        with metrics.span("cmd.stage.execute.process"):
+            for file_path in sorted_file_path_list:
+                file_stage_path = stage_path_parts.add_stage_prefix(file_path)
+
+                # For better reporting push down the information about original
+                # path if execution happens from temporary stage
+                if requires_temporary_stage:
+                    original_path = original_path_parts.add_stage_prefix(file_path)
+                else:
+                    original_path = file_stage_path
+
+                if file_path.endswith(".py"):
+                    result = self._execute_python(
+                        file_stage_path=file_stage_path,
+                        on_error=on_error,
+                        variables=python_variables,
+                        original_file=original_path,
+                    )
+                else:
+                    result = self._call_execute_immediate(
+                        file_stage_path=file_stage_path,
+                        variables=sql_variables,
+                        on_error=on_error,
+                        original_file=original_path,
+                    )
+                results.append(result)
 
         return results
 

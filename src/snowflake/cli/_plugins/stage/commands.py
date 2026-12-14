@@ -637,6 +637,7 @@ def _put(
     auto_compress: bool,
     refresh: bool,
 ):
+    metrics = get_cli_context().metrics
     if recursive and not source_path.is_file():
         cursor_generator = StageManager().put_recursive(
             local_path=source_path,
@@ -647,17 +648,19 @@ def _put(
         )
         output = CollectionResult(cursor_generator)
     else:
-        cursor = StageManager().put(
-            local_path=source_path.resolve(),
-            stage_path=destination_path,
-            overwrite=overwrite,
-            parallel=parallel,
-            auto_compress=auto_compress,
-        )
+        with metrics.span("cmd.stage.copy.upload"):
+            cursor = StageManager().put(
+                local_path=source_path.resolve(),
+                stage_path=destination_path,
+                overwrite=overwrite,
+                parallel=parallel,
+                auto_compress=auto_compress,
+            )
         output = QueryResult(cursor)
 
     if refresh:
-        StageManager().refresh(
-            StageManager.stage_path_parts_from_str(destination_path).stage_name
-        )
+        with metrics.span("cmd.stage.copy.provision"):
+            StageManager().refresh(
+                StageManager.stage_path_parts_from_str(destination_path).stage_name
+            )
     return output

@@ -23,7 +23,7 @@ from typing import Optional, Type, TypeVar
 
 import typer
 from click import ClickException
-from snowflake.cli._plugins.apps.app_yml import load_app_yml
+from snowflake.cli._plugins.apps.app_yml import APP_YML_FILENAME, load_app_yml
 from snowflake.cli._plugins.nativeapp.entities.application import ApplicationEntityModel
 from snowflake.cli._plugins.nativeapp.entities.application_package import (
     ApplicationPackageEntityModel,
@@ -33,6 +33,7 @@ from snowflake.cli.api.cli_global_context import (
     get_cli_context_manager,
 )
 from snowflake.cli.api.commands.decorators import _options_decorator_factory
+from snowflake.cli.api.console import cli_console
 from snowflake.cli.api.project.definition_conversion import (
     convert_project_definition_to_v2,
 )
@@ -42,6 +43,7 @@ from snowflake.cli.api.project.schemas.project_definition import (
     ProjectDefinition,
     ProjectDefinitionV1,
 )
+from snowflake.cli.api.secure_path import SecurePath
 
 
 class AppFlow(str, Enum):
@@ -81,6 +83,35 @@ def project_uses_app_yml() -> bool:
     raises (via :func:`load_app_yml`) rather than silently falling back.
     """
     return load_app_yml(_detection_project_root()) is not None
+
+
+_MIGRATE_TO_APP_YML_URL = (
+    "https://docs.snowflake.com/en/developer-guide/snowflake-app-runtime/"
+    "migrate-to-app-yml"
+)
+
+
+def _warn_snowflake_app_legacy_layout(project_root: Path) -> None:
+    """Warn that this Snowflake App Runtime project uses a deprecated layout.
+
+    Only the ``snowflake.yml`` flow calls this, and that flow runs only when no
+    ``app.yml`` (version 2) drives the project, so an ``app.yml`` found here is
+    a version-less or ``version: 1`` build-only manifest.
+    """
+    if SecurePath(project_root / APP_YML_FILENAME).is_file():
+        layout = "snowflake.yml and an app.yml without version: 2"
+        action = (
+            "Add version: 2 to app.yml and move the deployment settings from "
+            "snowflake.yml into it."
+        )
+    else:
+        layout = "snowflake.yml"
+        action = "Move the deployment settings to an app.yml with version: 2."
+    cli_console.stderr_warning(
+        f"Configuring a Snowflake App Runtime project with {layout} is deprecated "
+        "and will stop being supported in an upcoming version of Snowflake CLI. "
+        f"{action} See {_MIGRATE_TO_APP_YML_URL}"
+    )
 
 
 def set_app_flow(flow: AppFlow) -> None:
@@ -504,6 +535,8 @@ def with_app_flow_routing(
                 app_entity_id=app_entity_id,
             )
             set_app_flow(flow)
+            if flow == AppFlow.SNOWFLAKE_APP:
+                _warn_snowflake_app_legacy_layout(cli_context.project_root)
 
             if flow == AppFlow.NATIVE_APP and single_app_and_package:
                 app_definition, app_package_definition = _find_app_and_package_entities(

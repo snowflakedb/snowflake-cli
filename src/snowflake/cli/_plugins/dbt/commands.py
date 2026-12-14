@@ -38,6 +38,7 @@ from snowflake.cli._plugins.dbt.manager import (
 from snowflake.cli._plugins.object.command_aliases import add_object_command_aliases
 from snowflake.cli._plugins.object.commands import scope_option
 from snowflake.cli._plugins.stage.commands import copy as stage_copy
+from snowflake.cli.api.cli_global_context import get_cli_context
 from snowflake.cli.api.commands.command_docs import (
     DBT_DEPLOY_FORCE_WARNING,
     DBT_LIVE_VERSION_REQUIRED,
@@ -360,6 +361,19 @@ def _import_callback(value: Optional[list[str]]) -> Optional[list[str]]:
     return value
 
 
+def _execute_external_access_integration_callback(
+    value: Optional[list[str]],
+) -> Optional[list[str]]:
+    # Same approach as _import_callback: reuse the SQL renderer so a malformed
+    # integration name fails before the connection is established.
+    DBTManager._format_external_access_integrations_clause(value)  # noqa: SLF001
+    return value
+
+
+def _default_target_callback(value: Optional[str]) -> Optional[str]:
+    return _reject_control_chars(value, "--default-target")
+
+
 def _default_env_callback(value: Optional[str]) -> Optional[str]:
     return _reject_control_chars(value, "--default-env")
 
@@ -508,6 +522,140 @@ def _github_actions_git_metadata() -> tuple[
                 ),
             ),
             plain_text(
+                "The command uploads every file and folder under ",
+                code("--source"),
+                " except names that start with a dot, such as ",
+                code(".git"),
+                ", ",
+                code(".env"),
+                ", and ",
+                code(".venv"),
+                ". To leave out other files, use ",
+                code("--exclude"),
+                ", ",
+                code("--exclude-gitignore"),
+                ", or both. When files are excluded, the command output shows how "
+                "many. These rules apply:",
+            ),
+            bullet_list(
+                bullet(
+                    code("--exclude"),
+                    " takes a folder or file path relative to the project root (",
+                    code("--source"),
+                    "), not to the current directory. Pass ",
+                    code("--exclude"),
+                    " once for each path.",
+                ),
+                bullet(
+                    "An excluded folder is excluded with everything in it. Values are "
+                    "paths, not glob patterns. For example, ",
+                    code("--exclude docs"),
+                    " excludes only the ",
+                    code("docs"),
+                    " folder at the project root, not every folder named ",
+                    code("docs"),
+                    ".",
+                ),
+                bullet(
+                    "If an ",
+                    code("--exclude"),
+                    " path does not exist, the command prints a warning, skips the "
+                    "path, and continues the deploy. A CI job can exclude a generated "
+                    "folder such as ",
+                    code("dbt_packages"),
+                    " even when a fresh checkout does not have it.",
+                ),
+                bullet(
+                    code("--exclude-gitignore"),
+                    " applies the ",
+                    code(".gitignore"),
+                    " file in the project root with standard gitignore rules, "
+                    "including ",
+                    code("!"),
+                    " negation, ",
+                    code("/"),
+                    " anchoring, ",
+                    code("**"),
+                    ", and a trailing ",
+                    code("/"),
+                    " for folders. As in git, a file cannot be included again once "
+                    "its parent folder is excluded.",
+                ),
+                bullet(
+                    "Only the ",
+                    code(".gitignore"),
+                    " file in the project root is read. Nested ",
+                    code(".gitignore"),
+                    " files, ",
+                    code(".git/info/exclude"),
+                    ", and the global git excludes file are not applied. If the "
+                    "project root has no ",
+                    code(".gitignore"),
+                    " file, the command prints a warning and deploys without "
+                    "gitignore filtering.",
+                ),
+                bullet(
+                    "When you combine the two options, an ",
+                    code("--exclude"),
+                    " path stays excluded even if a ",
+                    code(".gitignore"),
+                    " negation rule would include it again.",
+                ),
+                bullet(
+                    code("dbt_project.yml"),
+                    " and the profiles file that the deploy uses are always uploaded. "
+                    "A ",
+                    code(".gitignore"),
+                    " rule never removes them. If one of them comes from ",
+                    code("--source"),
+                    " and matches a rule, the command prints a warning. Passing one "
+                    "of them to ",
+                    code("--exclude"),
+                    " is an error.",
+                ),
+                bullet(
+                    "A source ",
+                    code("env.yml"),
+                    " file that you exclude with either option is not uploaded or "
+                    "validated. An ",
+                    code("env.yml"),
+                    " file from ",
+                    code("--env-file-dir"),
+                    " is always uploaded, and passing ",
+                    code("env.yml"),
+                    " to ",
+                    code("--exclude"),
+                    " together with ",
+                    code("--env-file-dir"),
+                    " is an error.",
+                ),
+                bullet(
+                    "The command fails before it uploads anything if an ",
+                    code("--exclude"),
+                    " value is empty, points to the project root, or points outside "
+                    "the project, such as ",
+                    code("../shared"),
+                    ". Passing ",
+                    code("--exclude .gitignore"),
+                    " is also an error. Use ",
+                    code("--exclude-gitignore"),
+                    " instead.",
+                ),
+                bullet(
+                    "When auto-compile is enabled, the compile on deploy writes new ",
+                    code("target"),
+                    " and ",
+                    code("logs"),
+                    " folders to the dbt project object. These come from the "
+                    "compile, not from your upload, so they appear even when you "
+                    "exclude your local ",
+                    code("target"),
+                    " and ",
+                    code("logs"),
+                    " folders.",
+                ),
+            ),
+            plain_text(
                 "A profile defines ",
                 code("target"),
                 ", ",
@@ -621,6 +769,35 @@ def _github_actions_git_metadata() -> tuple[
                     "  --default-env prod"
                 ),
             ),
+            Example(
+                description=plain_text(
+                    "Deploy a project named ",
+                    code("jaffle_shop"),
+                    " and leave the ",
+                    code("docs"),
+                    " and ",
+                    code("integration_tests"),
+                    " folders and one model file out of the upload:",
+                ),
+                command=(
+                    "snow dbt deploy jaffle_shop \\\n"
+                    "  --exclude docs \\\n"
+                    "  --exclude integration_tests \\\n"
+                    "  --exclude models/scratch.sql"
+                ),
+            ),
+            Example(
+                description=plain_text(
+                    "Deploy a project named ",
+                    code("jaffle_shop"),
+                    ", leave out the files that the project-root ",
+                    code(".gitignore"),
+                    " file matches, and also leave out the ",
+                    code("docs"),
+                    " folder:",
+                ),
+                command="snow dbt deploy jaffle_shop --exclude-gitignore --exclude docs",
+            ),
         ),
     ),
 )
@@ -650,12 +827,33 @@ def deploy_dbt(
         show_default=False,
         default=None,
     ),
+    exclude: list[str] = typer.Option(
+        [],
+        "--exclude",
+        show_default=False,
+        help="Folder or file in the project to leave out of the upload, as a path "
+        "relative to the project root, e.g. docs or models/scratch.sql. "
+        "Repeatable: pass --exclude once per path. An excluded folder is "
+        "excluded with everything in it. A path that does not exist prints a "
+        "warning and is skipped. Excluded files are not uploaded to the dbt "
+        "project object.",
+    ),
+    exclude_gitignore: bool = typer.Option(
+        False,
+        "--exclude-gitignore",
+        show_default=False,
+        help="Leave out files matched by the .gitignore file in the project root. "
+        "Only the project-root .gitignore is read. dbt_project.yml and the "
+        "profiles file used for the deploy are always uploaded. Can be combined "
+        "with --exclude.",
+    ),
     force: Optional[bool] = typer.Option(
         False,
         help="Recreates the dbt project object with CREATE OR REPLACE DBT PROJECT. This removes all existing versions and run history.",
     ),
     default_target: Optional[str] = DefaultTargetOption(
         help="Default target for the dbt project. Mutually exclusive with --unset-default-target.",
+        callback=_default_target_callback,
     ),
     unset_default_target: Optional[bool] = UnsetDefaultTargetOption(
         help="Unset the default target for the dbt project. Mutually exclusive with --default-target.",
@@ -676,7 +874,8 @@ def deploy_dbt(
         None,
         "--external-access-integration",
         show_default=False,
-        help="External access integration to be used by the dbt object.",
+        help="External access integration for the dbt project. Repeatable. With "
+        "auto-compile enabled, Snowflake uses it to run dbt deps during deploy.",
     ),
     install_local_deps: Optional[bool] = typer.Option(
         False,
@@ -784,6 +983,8 @@ def deploy_dbt(
             env_file_path=env_file_path.resolve() if env_file_path else None,
             force=force,
             attrs=attrs,
+            exclude=exclude,
+            exclude_gitignore=exclude_gitignore,
         )
     )
 
@@ -865,6 +1066,16 @@ def before_callback(
         "hyphens). Single-quote a value that contains spaces, e.g. "
         "'@\"my stage\"/dir'.",
     ),
+    external_access_integrations: list[str] = typer.Option(
+        [],
+        "--external-access-integration",
+        show_default=False,
+        callback=_execute_external_access_integration_callback,
+        help="External access integration for this run, as an "
+        "EXTERNAL_ACCESS_INTEGRATIONS clause. Repeatable. Use it when the dbt "
+        "command needs network access during execution, for example deps on a "
+        "project deployed with --no-auto-compile.",
+    ),
     **options,
 ):
     """Handles global options passed before the command and takes pipeline name to be accessed through child context later."""
@@ -894,6 +1105,9 @@ for cmd in DBT_COMMANDS:
         use_shell_env_vars = ctx.parent.params.get("use_shell_env_vars", False)
         writeback = ctx.parent.params.get("writeback")
         imports = ctx.parent.params.get("imports")
+        external_access_integrations = ctx.parent.params.get(
+            "external_access_integrations"
+        )
         execute_args = (
             dbt_command,
             name,
@@ -911,6 +1125,7 @@ for cmd in DBT_COMMANDS:
                 use_shell_env_vars=use_shell_env_vars,
                 writeback=writeback,
                 imports=imports,
+                external_access_integrations=external_access_integrations,
             )
             return MessageResult(
                 f"Command submitted. You can check the result with `snow sql -q \"select execution_status from table(information_schema.query_history_by_user()) where query_id in ('{result.sfqid}');\"`"
@@ -923,21 +1138,26 @@ for cmd in DBT_COMMANDS:
                 use_shell_env_vars=use_shell_env_vars,
                 writeback=writeback,
                 imports=imports,
+                external_access_integrations=external_access_integrations,
             )
 
-            try:
-                columns = [column.name for column in result.description]
-                success_column_index = columns.index(RESULT_COLUMN_NAME)
-                stdout_column_index = columns.index(OUTPUT_COLUMN_NAME)
-            except ValueError:
-                raise CliError("Malformed server response")
-            try:
-                is_success, output = [
-                    (row[success_column_index], row[stdout_column_index])
-                    for row in result
-                ][-1]
-            except IndexError:
-                raise CliError("No data returned from server")
+            metrics = get_cli_context().metrics
+            with metrics.span("cmd.dbt.execute.fetch"):
+                try:
+                    with metrics.span("cmd.dbt.execute.fetch.columns"):
+                        columns = [column.name for column in result.description]
+                        success_column_index = columns.index(RESULT_COLUMN_NAME)
+                        stdout_column_index = columns.index(OUTPUT_COLUMN_NAME)
+                except ValueError:
+                    raise CliError("Malformed server response")
+                try:
+                    with metrics.span("cmd.dbt.execute.fetch.rows"):
+                        is_success, output = [
+                            (row[success_column_index], row[stdout_column_index])
+                            for row in result
+                        ][-1]
+                except IndexError:
+                    raise CliError("No data returned from server")
 
             if is_success is True:
                 return MessageResult(output)

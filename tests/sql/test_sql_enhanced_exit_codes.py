@@ -28,6 +28,16 @@ import pytest
             5,
             id="missing variable fails with 5",
         ),
+        pytest.param(
+            ("sql", "-q", "select <% foo"),
+            1,
+            id="malformed template syntax fails with 1",
+        ),
+        pytest.param(
+            ("sql", "-q", "select <% foo", "--enhanced-exit-codes"),
+            5,
+            id="malformed template syntax fails with 5",
+        ),
     ),
 )
 @mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")

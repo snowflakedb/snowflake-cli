@@ -16,6 +16,8 @@ from typing import Literal, Optional, Union
 
 from pydantic import Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
+from snowflake.cli.api.exceptions import FQNNameError
+from snowflake.cli.api.identifiers import FQN
 from snowflake.cli.api.project.schemas.entities.common import (
     EntityModelBaseWithArtifacts,
     MetaField,
@@ -189,19 +191,40 @@ class SnowflakeAppEntityModel(EntityModelBaseWithArtifacts):
 
         When a string is provided it is parsed as an FQN.  Any missing
         database/schema components are left as ``None`` and resolved to the
-        app's database/schema at deploy time.
+        app's database/schema at deploy time.  A dict whose ``name`` is a
+        ``DB.SCHEMA.NAME`` identifier is split the same way.
         """
         if value is None or value == "null":
             return None
         if isinstance(value, str):
-            from snowflake.cli.api.identifiers import FQN
-
             fqn = FQN.from_string(value)
             parsed: dict = {"name": fqn.name}
             if fqn.database:
                 parsed["database"] = fqn.database
             if fqn.schema:
                 parsed["schema"] = fqn.schema
+            return parsed
+        if isinstance(value, dict) and isinstance(value.get("name"), str):
+            try:
+                fqn = FQN.from_string(value["name"])
+            except FQNNameError:
+                # Not an identifier; let the field pattern report it.
+                return value
+            if fqn.database is None and fqn.schema is None:
+                return value
+            for key, part in (("database", fqn.database), ("schema", fqn.schema)):
+                explicit = value.get(key)
+                if part is not None and explicit is not None and explicit != part:
+                    raise ValueError(
+                        f"name '{value['name']}' is already qualified with {key} "
+                        f"'{part}', which conflicts with {key} '{explicit}'. "
+                        f"Set the {key} in one place."
+                    )
+            parsed = {**value, "name": fqn.name}
+            if fqn.schema:
+                parsed["schema"] = fqn.schema
+            if fqn.database:
+                parsed["database"] = fqn.database
             return parsed
         return value
 

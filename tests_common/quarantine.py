@@ -14,9 +14,9 @@
 """xfail tests that already fail on main, and only on pull requests.
 
 A listed node id is forgiven after deflake has finished retrying it, unless
-the pull request also edits that test's file. Pushes, the daily cron, and
-fork ``ok-to-test`` runs leave ``SNOWFLAKE_CLI_CHANGED_FILES`` unset or set
-the sentinel, so they stay strict.
+the pull request also edits that test's file. Pushes and the daily cron
+leave ``SNOWFLAKE_CLI_CHANGED_FILES`` unset or set the sentinel, so they
+stay strict.
 """
 from __future__ import annotations
 

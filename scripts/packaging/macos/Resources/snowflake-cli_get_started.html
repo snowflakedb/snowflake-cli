@@ -10,9 +10,15 @@ body {
 </style>
 <body>
 <h3>Congratulations! Software installation complete.</h3>
-<p>Complete the following steps to connect to Snowflake:</p>
+<p>Open a new terminal window and sign in with your browser using <span class="monospace">snow auth login</span> (public preview).<br/>
+    To enable it, set an environment variable:<br/>
+    <span class="monospace">export SNOWFLAKE_CLI_FEATURES_ENABLE_AUTH_COMMANDS=true</span><br/>
+    or add <span class="monospace">enable_auth_commands = true</span> under <span class="monospace">[cli.features]</span> in config.toml.<br/>
+    Then run:<br/>
+    <span class="monospace">snow auth login &lt;account&gt;</span>
+</p>
+<p>Prefer to set up a connection by hand? Complete the following steps instead:</p>
 <ol>
-    <li>Open a new terminal window.</li>
     <li>Execute the following command to add a new connection:<br/>
         <span class="monospace">snow connection add</span><br/>
     </li>

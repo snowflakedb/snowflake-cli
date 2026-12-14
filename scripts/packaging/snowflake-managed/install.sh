@@ -1048,6 +1048,25 @@ suggest_path_update() {
     fi
 }
 
+# Plain ASCII, and the same wording as the .deb and .rpm installers.
+# Shown only to a person at a terminal: not with NON_INTERACTIVE (which Docker
+# also sets) and not when stdout is a pipe or a file.
+# Never fails the install: a closed stdout must not trip set -e.
+print_auth_login_hint() {
+    if [ -n "$NON_INTERACTIVE" ] || [ ! -t 1 ]; then
+        return 0
+    fi
+    cat <<'EOF' || true
+
+Sign in with your browser using snow auth login (public preview).
+To enable it, set an environment variable:
+    export SNOWFLAKE_CLI_FEATURES_ENABLE_AUTH_COMMANDS=true
+or add enable_auth_commands = true under [cli.features] in config.toml.
+Then run:
+    snow auth login <account>
+EOF
+}
+
 main() {
     parse_args "$@"
 
@@ -1082,6 +1101,8 @@ main() {
     fi
 
     suggest_path_update
+
+    print_auth_login_hint
 }
 
 main "$@"

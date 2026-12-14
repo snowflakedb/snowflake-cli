@@ -18,6 +18,7 @@ import json
 import os
 import re
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -33,13 +34,15 @@ from snowflake.cli._plugins.dbt.constants import (
     SUPPORTED_DBT_VERSIONS_QUERY,
     WRITEBACK_CLAUSE,
 )
+from snowflake.cli._plugins.dbt.exclusions import DeployExclusions
 from snowflake.cli._plugins.object.manager import ObjectManager
 from snowflake.cli._plugins.stage.manager import StageManager
+from snowflake.cli.api.cli_global_context import get_cli_context, span
 from snowflake.cli.api.console import cli_console
 from snowflake.cli.api.constants import DEFAULT_SIZE_LIMIT_MB, ObjectType
 from snowflake.cli.api.exceptions import CliArgumentError, CliError
 from snowflake.cli.api.identifiers import FQN
-from snowflake.cli.api.project.util import to_string_literal
+from snowflake.cli.api.project.util import is_valid_identifier, to_string_literal
 from snowflake.cli.api.secure_path import SecurePath
 from snowflake.cli.api.sql_execution import SqlExecutionMixin
 from snowflake.cli.api.utils.types import try_cast_to_bool
@@ -277,7 +280,8 @@ class DBTManager(SqlExecutionMixin):
 
     def _get_supported_dbt_versions(self) -> List[str]:
         try:
-            row = self.execute_query(SUPPORTED_DBT_VERSIONS_QUERY).fetchone()
+            with get_cli_context().metrics.span("cmd.dbt.deploy.validate.dbt_version"):
+                row = self.execute_query(SUPPORTED_DBT_VERSIONS_QUERY).fetchone()
         except ProgrammingError as exc:
             raise CliError(
                 "Could not fetch supported dbt versions from server. "
@@ -317,77 +321,125 @@ class DBTManager(SqlExecutionMixin):
         force: bool,
         attrs: DBTDeployAttributes,
         env_file_path: Optional[SecurePath] = None,
+        exclude: Sequence[str] | None = None,
+        exclude_gitignore: bool = False,
     ) -> SnowflakeCursor:
-        dbt_project_path = path / "dbt_project.yml"
-        if not dbt_project_path.exists():
-            raise CliError(
-                f"dbt_project.yml does not exist in directory {path.path.absolute()}."
-            )
+        metrics = get_cli_context().metrics
 
-        with dbt_project_path.open(read_file_limit_mb=DEFAULT_SIZE_LIMIT_MB) as fd:
-            dbt_project = yaml.safe_load(fd)
-            try:
-                profile = dbt_project["profile"]
-            except KeyError:
-                raise CliError("`profile` is not defined in dbt_project.yml")
-
-        self._validate_profiles(profiles_path, profile, attrs.default_target)
-
-        if attrs.dbt_version:
-            self._validate_dbt_version(attrs.dbt_version)
-
-        # env.yml comes from --env-file-dir if given, else the source dir
-        # (env.yml is optional, so it may be absent in either case).
-        env_source_path = env_file_path if env_file_path is not None else path
-        env_file = env_source_path / ENV_FILENAME
-        if env_file_path is not None and not env_file.exists():
-            raise CliError(
-                f"{ENV_FILENAME} does not exist in directory {env_file_path.path.absolute()}."
-            )
-        # Parse/validate before any network call so duplicate keys / invalid
-        # YAML fail fast, whether env.yml came from --env-file-dir or the
-        # source directory.
-        env_yml_content = (
-            self._validate_and_parse_env_file(env_file) if env_file.exists() else None
-        )
-
-        with cli_console.phase("Creating temporary stage"):
-            stage_manager = StageManager()
-            stage_fqn = FQN.from_resource(ObjectType.DBT_PROJECT, fqn, "STAGE")
-            stage_manager.create(stage_fqn, temporary=True)
-            stage_name = stage_manager.get_standard_stage_prefix(stage_fqn)
-
-        with cli_console.phase("Copying project files to stage"):
-            with TemporaryDirectory() as tmp:
-                tmp_path = Path(tmp)
-                stage_manager.copy_to_tmp_dir(path.path, tmp_path)
-                self._prepare_profiles_file(
-                    profiles_path,
-                    SecurePath(tmp_path),
-                    is_project_root=profiles_path.path.resolve() == path.path.resolve(),
+        with metrics.span("cmd.dbt.deploy.validate"):
+            dbt_project_path = path / "dbt_project.yml"
+            if not dbt_project_path.exists():
+                raise CliError(
+                    f"dbt_project.yml does not exist in directory {path.path.absolute()}."
                 )
-                if env_yml_content is not None:
-                    self._write_env_file(env_yml_content, tmp_path)
-                result_count = len(
-                    list(
-                        stage_manager.put_recursive(
-                            path.path, stage_name, temp_directory=tmp_path
+
+            with dbt_project_path.open(read_file_limit_mb=DEFAULT_SIZE_LIMIT_MB) as fd:
+                dbt_project = yaml.safe_load(fd)
+                try:
+                    profile = dbt_project["profile"]
+                except KeyError:
+                    raise CliError("`profile` is not defined in dbt_project.yml")
+
+            # Files the deployed object needs at its root. They are never excluded.
+            # The injected ones are written from another directory, not --source.
+            is_project_root = profiles_path.path.resolve() == path.path.resolve()
+            protected: dict[str, str] = {
+                "dbt_project.yml": "which every dbt project object requires"
+            }
+            injected: set[str] = set()
+            profiles_filename = self._resolve_profiles_filename(profiles_path)
+            if profiles_filename is not None:
+                protected[profiles_filename] = "the profiles file this deploy uses"
+                if not is_project_root:
+                    injected.add(profiles_filename)
+            if env_file_path is not None:
+                protected[
+                    ENV_FILENAME
+                ] = "which --env-file-dir writes to the project root"
+                injected.add(ENV_FILENAME)
+            # Validate exclusions before any query so a bad --exclude fails fast.
+            exclusions = DeployExclusions.build(
+                path,
+                exclude=exclude,
+                exclude_gitignore=exclude_gitignore,
+                protected=protected,
+            )
+
+            self._validate_profiles(profiles_path, profile, attrs.default_target)
+
+            if attrs.dbt_version:
+                self._validate_dbt_version(attrs.dbt_version)
+
+            # env.yml comes from --env-file-dir if given, else the source dir
+            # (env.yml is optional, so it may be absent in either case).
+            env_source_path = env_file_path if env_file_path is not None else path
+            env_file = env_source_path / ENV_FILENAME
+            if env_file_path is not None and not env_file.exists():
+                raise CliError(
+                    f"{ENV_FILENAME} does not exist in directory {env_file_path.path.absolute()}."
+                )
+            # Parse/validate before any network call so duplicate keys / invalid
+            # YAML fail fast, whether env.yml came from --env-file-dir or the
+            # source directory. A source env.yml that is excluded is not uploaded,
+            # so it is not validated either.
+            env_yml_content = (
+                self._validate_and_parse_env_file(env_file)
+                if env_file.exists()
+                and (env_file_path is not None or not exclusions.excludes(ENV_FILENAME))
+                else None
+            )
+
+        with metrics.span("cmd.dbt.deploy.upload"):
+            with cli_console.phase("Creating temporary stage"):
+                with metrics.span("cmd.dbt.deploy.upload.stage"):
+                    stage_manager = StageManager()
+                    stage_fqn = FQN.from_resource(ObjectType.DBT_PROJECT, fqn, "STAGE")
+                    stage_manager.create(stage_fqn, temporary=True)
+                    stage_name = stage_manager.get_standard_stage_prefix(stage_fqn)
+
+            with cli_console.phase("Copying project files to stage"):
+                with TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    stage_manager.copy_to_tmp_dir(path.path, tmp_path)
+                    self._prepare_profiles_file(
+                        profiles_path,
+                        SecurePath(tmp_path),
+                        is_project_root=is_project_root,
+                        exclusions=exclusions,
+                    )
+                    if env_yml_content is not None:
+                        self._write_env_file(env_yml_content, tmp_path)
+                    if exclusions.active:
+                        # Last step before upload, so nothing excluded is re-added.
+                        excluded_count = exclusions.apply(
+                            tmp_path, protected=protected.keys(), injected=injected
+                        )
+                        cli_console.step(
+                            f"Excluded {excluded_count} "
+                            f"{_plural(excluded_count, 'file', 'files')}"
+                        )
+                    result_count = len(
+                        list(
+                            stage_manager.put_recursive(
+                                path.path, stage_name, temp_directory=tmp_path
+                            )
                         )
                     )
-                )
-                cli_console.step(f"Copied {result_count} files")
+                    cli_console.step(f"Copied {result_count} files")
 
-        with cli_console.phase("Creating DBT project"):
-            if force is True:
-                return self._deploy_create_or_replace(fqn, stage_name, attrs)
-            else:
-                dbt_object_attributes = self.get_dbt_object_attributes(fqn)
-                if dbt_object_attributes is not None:
-                    return self._deploy_alter(
-                        fqn, stage_name, dbt_object_attributes, attrs
-                    )
+        with metrics.span("cmd.dbt.deploy.provision"):
+            with cli_console.phase("Creating DBT project"):
+                if force is True:
+                    return self._deploy_create_or_replace(fqn, stage_name, attrs)
                 else:
-                    return self._deploy_create(fqn, stage_name, attrs)
+                    with metrics.span("cmd.dbt.deploy.provision.describe"):
+                        dbt_object_attributes = self.get_dbt_object_attributes(fqn)
+                    if dbt_object_attributes is not None:
+                        return self._deploy_alter(
+                            fqn, stage_name, dbt_object_attributes, attrs
+                        )
+                    else:
+                        return self._deploy_create(fqn, stage_name, attrs)
 
     def _deploy_alter(
         self,
@@ -406,7 +458,9 @@ class DBTManager(SqlExecutionMixin):
             current_default_target is None
             or current_default_target.lower() != attrs.default_target.lower()
         ):
-            set_properties.append(f"DEFAULT_TARGET='{attrs.default_target}'")
+            set_properties.append(
+                f"DEFAULT_TARGET={to_string_literal(attrs.default_target)}"
+            )
 
         # Always issue SET/UNSET when the user asks; the server treats
         # UNSET-on-null as a no-op.
@@ -485,8 +539,10 @@ class DBTManager(SqlExecutionMixin):
             requested_set = set(requested)
             return current_set != requested_set
         elif install_local_deps:
-            current_set = set(current) if current else set()
-            return current_set != set()
+            # An unset integration (None) is not the same as an empty list: only
+            # EXTERNAL_ACCESS_INTEGRATIONS = () makes deployment run dbt deps, so
+            # set it unless the object already has exactly that.
+            return current is None or len(current) > 0
         return False
 
     def _execute_property_updates(
@@ -509,7 +565,7 @@ class DBTManager(SqlExecutionMixin):
         query = f"CREATE DBT PROJECT {fqn}"
         query += f"\nFROM {stage_name}"
         if attrs.default_target:
-            query += f" DEFAULT_TARGET='{attrs.default_target}'"
+            query += f" DEFAULT_TARGET={to_string_literal(attrs.default_target)}"
         if attrs.default_env:
             query += f" DEFAULT_ENVIRONMENT={to_string_literal(attrs.default_env)}"
         if attrs.dbt_version:
@@ -554,7 +610,7 @@ class DBTManager(SqlExecutionMixin):
         query = f"CREATE OR REPLACE DBT PROJECT {fqn}"
         query += f"\nFROM {stage_name}"
         if attrs.default_target:
-            query += f" DEFAULT_TARGET='{attrs.default_target}'"
+            query += f" DEFAULT_TARGET={to_string_literal(attrs.default_target)}"
         if attrs.default_env:
             query += f" DEFAULT_ENVIRONMENT={to_string_literal(attrs.default_env)}"
         if attrs.dbt_version:
@@ -676,12 +732,14 @@ class DBTManager(SqlExecutionMixin):
         return errors
 
     def _validate_role(self, role_name: str) -> bool:
-        try:
-            with self.use_role(role_name):
-                self.execute_query("select 1")
-            return True
-        except ProgrammingError:
-            return False
+        with get_cli_context().metrics.span("cmd.dbt.deploy.validate.role") as span:
+            try:
+                with self.use_role(role_name):
+                    self.execute_query("select 1")
+                return True
+            except ProgrammingError as exc:
+                span.finish(error=exc)
+                return False
 
     @staticmethod
     def _warn_and_reconcile_profiles(
@@ -689,6 +747,7 @@ class DBTManager(SqlExecutionMixin):
         tmp_path: SecurePath,
         filename: str,
         is_project_root: bool,
+        exclusions: DeployExclusions | None = None,
     ) -> None:
         """Warn when both profiles files are present and reconcile tmp_path.
 
@@ -703,12 +762,17 @@ class DBTManager(SqlExecutionMixin):
             return
         if (profiles_path / PROFILES_FILENAME).exists():
             if is_project_root:
+                if exclusions is not None and exclusions.excludes(PROFILES_FILENAME):
+                    presence = (
+                        f"{PROFILES_FILENAME} is excluded from the deployed object."
+                    )
+                else:
+                    presence = "Both files will be present in the deployed object."
                 cli_console.warning(
                     f"Both {DBT_PROJECTS_PROFILES_FILENAME} and "
                     f"{PROFILES_FILENAME} found in the project root. "
                     f"{DBT_PROJECTS_PROFILES_FILENAME} takes precedence "
-                    f"and will be used for deployment. Both files will be "
-                    f"present in the deployed object."
+                    f"and will be used for deployment. {presence}"
                 )
             else:
                 cli_console.warning(
@@ -735,11 +799,21 @@ class DBTManager(SqlExecutionMixin):
         profiles_path: SecurePath,
         tmp_path: SecurePath,
         is_project_root: bool = False,
+        exclusions: DeployExclusions | None = None,
     ):
+        filename = DBTManager._resolve_profiles_filename(profiles_path)
         # Redact all candidate profiles files that copy_to_tmp_dir placed in
         # tmp_path before any are staged — comments may contain credentials.
-        # Validation runs later, only on the winner.
+        # Validation runs later, only on the winner. A candidate that will be
+        # excluded is never uploaded, so it is not parsed. The winner staged
+        # from the project root is always kept, so it is always redacted.
         for candidate in DBTManager._candidate_profiles_filenames():
+            if (
+                exclusions is not None
+                and exclusions.excludes(candidate)
+                and not (is_project_root and candidate == filename)
+            ):
+                continue
             f = tmp_path / candidate
             if f.exists():
                 with f.open(read_file_limit_mb=DEFAULT_SIZE_LIMIT_MB) as fd:
@@ -748,7 +822,6 @@ class DBTManager(SqlExecutionMixin):
                 with f.open(mode="w") as tfd:
                     yaml.safe_dump(content, tfd, sort_keys=False)
 
-        filename = DBTManager._resolve_profiles_filename(profiles_path)
         if filename is None:
             # _validate_profiles runs first and already errors when no profiles
             # file exists; guard defensively in case this is called directly.
@@ -759,7 +832,7 @@ class DBTManager(SqlExecutionMixin):
         # Warn the user if needed and reconcile tmp_path so the deployed object
         # is consistent with the winner. No-op when profiles.yml wins.
         DBTManager._warn_and_reconcile_profiles(
-            profiles_path, tmp_path, filename, is_project_root
+            profiles_path, tmp_path, filename, is_project_root, exclusions
         )
 
         # Copy the winner from --profiles-dir into tmp_path (redacted).
@@ -795,6 +868,7 @@ class DBTManager(SqlExecutionMixin):
         with target_env_file.open(mode="w") as tfd:
             tfd.write(content)
 
+    @span("cmd.dbt.execute.process")
     def execute(
         self,
         dbt_command: str,
@@ -807,6 +881,7 @@ class DBTManager(SqlExecutionMixin):
         use_shell_env_vars: bool = False,
         writeback: Optional[bool] = None,
         imports: Optional[List[str]] = None,
+        external_access_integrations: Optional[List[str]] = None,
     ) -> SnowflakeCursor:
         if dbt_cli_args:
             processed_args = self._process_dbt_args(dbt_cli_args)
@@ -815,6 +890,9 @@ class DBTManager(SqlExecutionMixin):
         query += self._format_imports_clause(imports)
         if dbt_version:
             query += f" dbt_version={to_string_literal(dbt_version)}"
+        query += self._format_external_access_integrations_clause(
+            external_access_integrations
+        )
         if environment:
             query += f" ENVIRONMENT={to_string_literal(environment)}"
         if writeback is not None:
@@ -862,6 +940,22 @@ class DBTManager(SqlExecutionMixin):
             query += env_vars_clause
         query += f" args={to_string_literal(dbt_command)}"
         return self.execute_query(query, _exec_async=run_async)
+
+    @staticmethod
+    def _format_external_access_integrations_clause(
+        external_access_integrations: Optional[List[str]],
+    ) -> str:
+        if not external_access_integrations:
+            return ""
+        for integration in external_access_integrations:
+            if not is_valid_identifier(integration):
+                raise CliError(
+                    f"Invalid --external-access-integration value {integration!r}. "
+                    "Pass the name of an external access integration, for "
+                    'example dbt_ext_access or "My Integration".'
+                )
+        rendered = ", ".join(external_access_integrations)
+        return f" EXTERNAL_ACCESS_INTEGRATIONS=({rendered})"
 
     @staticmethod
     def _format_imports_clause(imports: Optional[List[str]]) -> str:

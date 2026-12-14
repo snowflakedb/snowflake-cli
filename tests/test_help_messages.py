@@ -22,6 +22,7 @@ from snowflake.cli._app.commands_registration.command_plugins_loader import (
     load_only_builtin_command_plugins,
 )
 from snowflake.cli.api.constants import PYTHON_3_12
+from snowflake.cli.api.plugins.command import CommandType
 from typer.core import TyperGroup
 
 SNOW_CORTEX_SEARCH = "Performs query search using Cortex Search Services."
@@ -39,21 +40,35 @@ def iter_through_all_commands(command_groups_only: bool = False):
     no_command: List[str] = []
     yield no_command
 
-    def _iter_through_commands(command, path):
+    def _iter_through_commands(command, path, command_type=None):
+        collapsed_group = (
+            command_type == CommandType.COMMAND_GROUP
+            and len(path) == 1
+            and not getattr(command, "commands", {})
+        )
+        if collapsed_group and command_groups_only:
+            yield list(path)
+        if collapsed_group:
+            path = [path[0], command.name]
         if not command_groups_only or isinstance(command, TyperGroup):
             yield list(path)
 
         for subpath, subcommand in getattr(command, "commands", {}).items():
             path.append(subpath)
-            yield from _iter_through_commands(subcommand, path)
+            yield from _iter_through_commands(subcommand, path, command_type)
             path.pop()
 
     builtin_plugins = load_only_builtin_command_plugins()
     for plugin in builtin_plugins:
         spec = plugin.command_spec
         if not plugin.plugin_name in ignore_plugins:
+            command_path = spec.full_command_path.path_segments
+            if spec.command_type == CommandType.COMMAND_GROUP and not isinstance(
+                spec.command, TyperGroup
+            ):
+                command_path = [plugin.plugin_name]
             yield from _iter_through_commands(
-                spec.command, spec.full_command_path.path_segments
+                spec.command, command_path, spec.command_type
             )
 
 

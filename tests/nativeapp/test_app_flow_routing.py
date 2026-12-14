@@ -358,6 +358,85 @@ class TestAppFlowRoutingPropagatesToContext(_ResetAppFlowMixin):
         assert get_cli_context().app_flow == "native_app"
 
 
+_DEPRECATION = "is deprecated and will stop being supported in an upcoming version"
+
+
+class TestSnowflakeAppLegacyLayoutDeprecation:
+    """Snowflake App Runtime commands warn when the project is read from
+    ``snowflake.yml`` instead of an ``app.yml`` with ``version: 2``."""
+
+    def test_snowflake_yml_project_warns(self, runner, project_directory):
+        with project_directory("snowflake_app_v2"):
+            result = runner.invoke(["app", "bundle"])
+
+        assert result.exit_code == 0, result.output
+        assert (
+            "Configuring a Snowflake App Runtime project with snowflake.yml "
+            f"{_DEPRECATION}" in result.output
+        )
+        assert (
+            "Move the deployment settings to an app.yml with version: 2."
+            in result.output
+        )
+        assert "/snowflake-app-runtime/migrate-to-app-yml" in result.output
+        assert result.output.count(_DEPRECATION) == 1
+
+    @pytest.mark.parametrize(
+        "app_yml",
+        [
+            pytest.param("runtime: node\n", id="version-less"),
+            pytest.param("version: 1\nruntime: node\n", id="version-1"),
+        ],
+    )
+    def test_pre_v2_app_yml_with_snowflake_yml_warns(
+        self, runner, project_directory, app_yml
+    ):
+        with project_directory("snowflake_app_v2") as project_root:
+            (project_root / "app.yml").write_text(app_yml)
+            result = runner.invoke(["app", "bundle"])
+
+        assert result.exit_code == 0, result.output
+        assert (
+            "Configuring a Snowflake App Runtime project with snowflake.yml and "
+            f"an app.yml without version: 2 {_DEPRECATION}" in result.output
+        )
+        assert (
+            "Add version: 2 to app.yml and move the deployment settings from "
+            "snowflake.yml into it." in result.output
+        )
+
+    def test_app_yml_v2_project_does_not_warn(self, runner, project_directory):
+        with project_directory("snowflake_app_yml_streamlit"):
+            result = runner.invoke(["app", "bundle"])
+
+        assert result.exit_code == 0, result.output
+        assert _DEPRECATION not in result.output
+
+    def test_app_yml_v2_next_to_snowflake_yml_does_not_warn(
+        self, runner, project_directory
+    ):
+        with project_directory("snowflake_app_v2") as project_root:
+            (project_root / "app.yml").write_text("version: 2\nname: MY_APP\n")
+            result = runner.invoke(["app", "bundle"])
+
+        assert result.exit_code == 0, result.output
+        assert _DEPRECATION not in result.output
+
+    def test_native_app_project_does_not_warn(self, runner, project_directory):
+        with project_directory("napp_project_2"):
+            result = runner.invoke(["app", "bundle"])
+
+        assert result.exit_code == 0, result.output
+        assert _DEPRECATION not in result.output
+
+    def test_silent_suppresses_warning(self, runner, project_directory):
+        with project_directory("snowflake_app_v2"):
+            result = runner.invoke(["app", "bundle", "--silent"])
+
+        assert result.exit_code == 0, result.output
+        assert _DEPRECATION not in result.output
+
+
 class TestNativeAppOnlyGuards:
     """Commands like ``run`` / ``publish`` / ``diff`` that only make sense for
     Native App projects must produce a clear error when the project contains

@@ -21,6 +21,10 @@ from pathlib import Path
 import typer
 from snowflake.cli import __about__
 from snowflake.cli.__about__ import CLIInstallationSource
+from snowflake.cli._app.printing import (
+    install_structured_error_rendering,
+    print_structured_error,
+)
 from snowflake.cli._app.version_check import (
     maybe_show_new_version_banner,
     reset_banner_display_state,
@@ -37,6 +41,8 @@ log = logging.getLogger(__name__)
 def _handle_exception(exception: Exception):
     from snowflake.cli._plugins.feedback.error_hint import print_armed_feedback_hint
 
+    if print_structured_error(exception):
+        raise SystemExit(1)
     if get_cli_context().enable_tracebacks:
         print_armed_feedback_hint(exception)
         raise exception
@@ -82,6 +88,13 @@ def _maybe_init_config_from_args(*call_args) -> None:
         config_init(config_path)
 
 
+def _run_managed_auto_upgrade(argv: list[str]) -> None:
+    """Load and run the managed upgrade engine. Lazy so PyPI never imports it."""
+    from snowflake.cli._plugins.upgrade.auto import maybe_auto_upgrade_and_spawn
+
+    maybe_auto_upgrade_and_spawn(argv)
+
+
 def _maybe_auto_upgrade(argv: list[str]) -> None:
     """After config init, before the command. Lazy import; fail-open.
 
@@ -93,15 +106,17 @@ def _maybe_auto_upgrade(argv: list[str]) -> None:
     if __about__.INSTALLATION_SOURCE != CLIInstallationSource.SNOWFLAKE_MANAGED:
         return
     try:
-        from snowflake.cli._plugins.upgrade.auto import maybe_auto_upgrade_and_spawn
-
-        maybe_auto_upgrade_and_spawn(argv)
+        with get_cli_context().metrics.span("core.startup.auto_upgrade"):
+            _run_managed_auto_upgrade(argv)
     except Exception:
         log.debug("Auto-upgrade hook failed open", exc_info=True)
 
 
 def _run_cli_invocation(self, run):
     """Shared startup/teardown for both ``__call__`` and ``main`` entry points."""
+    # Production entry: ``snow`` goes through SnowCliMainTyper.__call__/main.
+    # Tests go through CliAppFactory + typer.get_command and install there.
+    install_structured_error_rendering()
     argv = sys.argv[1:]
     if "--agent-args" in argv:
         argv = argv[: argv.index("--agent-args")]

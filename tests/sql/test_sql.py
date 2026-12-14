@@ -28,6 +28,7 @@ from snowflake.cli.api.cli_global_context import (
 from snowflake.cli.api.constants import ObjectType
 from snowflake.cli.api.exceptions import (
     CliArgumentError,
+    CliSqlError,
     ShowSpecificObjectMultipleRowsError,
     SnowflakeSQLExecutionError,
 )
@@ -757,6 +758,114 @@ def test_sql_set_output_format_still_changes_format_after_option(
     assert "| 1 |" in result.output
 
 
+_TIMING_WARNING = "no effect with -q, -f or -i"
+
+
+def _collapse_whitespace(text: str) -> str:
+    """Undo Rich line wrapping so a long warning can be matched as one line."""
+    return " ".join(text.split())
+
+
+@pytest.mark.parametrize("option", ["timing", "timing_in_output_file"])
+@pytest.mark.parametrize(
+    "value,expected", [("false", False), ("NO", False), ("off", False), ("0", False)]
+)
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_timing_false_is_accepted_silently_in_one_shot(
+    mock_execute, mock_connect, runner, mock_cursor, option, value, expected
+):
+    mock_execute.return_value = (mock_cursor([(1,)], ["n"]) for _ in range(1))
+    result = runner.invoke(["sql", "-q", "select 1 as n", "-o", f"{option}={value}"])
+    assert result.exit_code == 0, result.output
+    assert "| 1 |" in result.output
+    assert _TIMING_WARNING not in result.output
+    assert getattr(get_cli_context(), option) is expected
+
+
+@pytest.mark.parametrize("option", ["timing", "timing_in_output_file"])
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_timing_true_warns_in_one_shot(
+    mock_execute, mock_connect, runner, mock_cursor, option
+):
+    mock_execute.return_value = (mock_cursor([(1,)], ["n"]) for _ in range(1))
+    result = runner.invoke(["sql", "-q", "select 1 as n", "-o", f"{option}=yes"])
+    assert result.exit_code == 0, result.output
+    assert f"-o {option}=true has {_TIMING_WARNING}" in _collapse_whitespace(
+        result.output
+    )
+    assert "| 1 |" in result.output
+    mock_execute.assert_called_once()
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_timing_warning_names_both_options(
+    mock_execute, mock_connect, runner, mock_cursor
+):
+    mock_execute.return_value = (mock_cursor([(1,)], ["n"]) for _ in range(1))
+    result = runner.invoke(
+        [
+            "sql",
+            "-q",
+            "select 1 as n",
+            "-o",
+            "timing=true",
+            "-o",
+            "timing_in_output_file=true",
+        ]
+    )
+    assert result.exit_code == 0, result.output
+    assert (
+        f"-o timing=true and -o timing_in_output_file=true have {_TIMING_WARNING}"
+        in _collapse_whitespace(result.output)
+    )
+
+
+@pytest.mark.parametrize("option", ["timing", "timing_in_output_file"])
+@pytest.mark.parametrize("value", ["", "maybe"])
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_timing_invalid_value_runs_no_sql(
+    mock_execute, mock_connect, runner, tmp_path, option, value
+):
+    spool = tmp_path / "out.txt"
+    result = runner.invoke(
+        [
+            "sql",
+            "-q",
+            "select 1 as n",
+            "-o",
+            f"output_file={spool}",
+            "-o",
+            f"{option}={value}",
+        ]
+    )
+    assert result.exit_code != 0
+    assert f"Invalid value for {option}: {value!r}. Use true or false." in result.output
+    assert not spool.exists()
+    mock_execute.assert_not_called()
+
+
+@pytest.mark.parametrize("option", ["timing", "timing_in_output_file"])
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_timing_last_wins(
+    mock_execute, mock_connect, runner, mock_cursor, option
+):
+    mock_execute.return_value = (mock_cursor([(1,)], ["n"]) for _ in range(1))
+    result = runner.invoke(
+        [
+            "sql",
+            "-q",
+            "select 1 as n",
+            "-o",
+            f"{option}=true",
+            "-o",
+            f"{option}=false",
+        ]
+    )
+    assert result.exit_code == 0, result.output
+    assert getattr(get_cli_context(), option) is False
+    assert _TIMING_WARNING not in result.output
+
+
 @mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
 def test_sql_option_output_file_unwritable_path(
     mock_execute, mock_connect, runner, tmp_path
@@ -1196,7 +1305,52 @@ def test_mixed_template_syntax_error(mock_execute_query, runner):
 )
 def test_execution_fails_if_unknown_variable(runner, query):
     result = runner.invoke(["sql", "-q", query, "-D", "bbb=1"])
+    assert result.exit_code == 1
     assert "SQL template rendering error: 'foo' is undefined" in result.output
+
+
+@pytest.mark.parametrize(
+    "query, extra_args",
+    [
+        ("select <% foo", []),
+        ("select &{ foo", []),
+        ("select <% 1 + %>", []),
+        ("select <% foo | nonexistent_filter %>", []),
+        ("select {{ foo", ["--enable-templating", "jinja"]),
+        ("{% if x %}select 1;", ["--enable-templating", "jinja"]),
+        ("select <% foo", ["--enable-templating", "all"]),
+        ("select &{ foo", ["--enable-templating", "all"]),
+    ],
+)
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_execution_fails_with_rendering_error_on_malformed_template(
+    mock_execute, runner, query, extra_args
+):
+    result = runner.invoke(["sql", "-q", query, *extra_args])
+    assert result.exit_code == 1
+    assert "SQL template rendering error:" in result.output
+    assert "An unexpected exception occurred" not in result.output
+    mock_execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "content, extra_args",
+    [
+        ("select <% foo", []),
+        ("select {{ foo", ["--enable-templating", "jinja"]),
+    ],
+)
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_file_execution_fails_with_rendering_error_on_malformed_template(
+    mock_execute, runner, tmp_path, content, extra_args
+):
+    sql_file = tmp_path / "bad.sql"
+    sql_file.write_text(content, encoding="utf-8")
+    result = runner.invoke(["sql", "-f", str(sql_file), *extra_args])
+    assert result.exit_code == 1
+    assert "SQL template rendering error:" in result.output
+    assert "An unexpected exception occurred" not in result.output
+    mock_execute.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1534,12 +1688,25 @@ def test_standard_variable_containing_jinja_block(mock_execute_query):
 
 
 @mock.patch("snowflake.cli._plugins.sql.manager.SqlManager._execute_string")
-def test_jinja_undefined_var_in_block_gives_error(mock_execute_query):
+def test_jinja_undefined_var_in_block_gives_error(mock_execute_query, runner):
+    result = runner.invoke(
+        [
+            "sql",
+            "-q",
+            "{% if undefined_var %}select 1;{% endif %}",
+            "--enable-templating",
+            "jinja",
+        ]
+    )
+    assert result.exit_code == 1
+    assert "SQL template rendering error: 'undefined_var' is undefined" in result.output
+    assert "An unexpected exception occurred" not in result.output
+    mock_execute_query.assert_not_called()
+
     manager = SqlManager()
-    query = "{% if undefined_var %}select 1;{% endif %}"
-    with pytest.raises(Exception, match="undefined"):
-        _, results = manager.execute(
-            query=query,
+    with pytest.raises(CliSqlError, match="SQL rendering error"):
+        manager.execute(
+            query="{% if undefined_var %}select 1;{% endif %}",
             files=None,
             std_in=False,
             data={},
@@ -1549,7 +1716,7 @@ def test_jinja_undefined_var_in_block_gives_error(mock_execute_query):
                 enable_jinja_syntax=True,
             ),
         )
-        list(results)
+    mock_execute_query.assert_not_called()
 
 
 @pytest.mark.parametrize(

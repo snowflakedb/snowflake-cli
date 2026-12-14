@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from unittest import mock
+from unittest.mock import patch
 
 import pytest
 from rich.style import Style
@@ -23,6 +24,7 @@ from snowflake.cli._plugins.dcm.reporters.unit_test import (
 )
 from snowflake.cli.api.exceptions import CliError
 
+from tests.dcm.encoding_console import encoded_console
 from tests.dcm.test_reporters.utils import (
     CLI_CONSOLE_PATH,
     RENDERABLE_PATH,
@@ -220,6 +222,34 @@ class TestUnitTestReporter:
         output = capture_reporter_output(UnitTestReporter(), FakeCursor(data))
         assert "expected 10 rows, got 3" in output
         assert "hello" not in output
+
+    def test_mixed_status_uses_ascii_chrome(self):
+        # given
+        data = {
+            "status": "FAILED",
+            "scripts": [
+                {"script_name": "script_a", "passed": True, "output": "hello"},
+                {
+                    "script_name": "script_b",
+                    "passed": False,
+                    "error_message": "boom",
+                },
+            ],
+        }
+        console = encoded_console("cp1252")
+
+        # when
+        with patch(
+            "snowflake.cli._plugins.dcm.glyphs.get_console", return_value=console
+        ):
+            output = capture_reporter_output(UnitTestReporter(), FakeCursor(data))
+
+        # then
+        assert "script_a  PASSED" in output
+        assert "script_b  FAILED" in output
+        assert "`- hello" in output
+        assert "`- boom" in output
+        assert "└" not in output
 
     def test_script_with_unrecognized_passed_value_counts_and_renders_as_failure(self):
         """An UNKNOWN status (missing/non-boolean 'passed') is not a clean

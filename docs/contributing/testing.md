@@ -105,7 +105,7 @@ The fixtures you'll reach for most often in unit tests:
 
 | Fixture | What it gives you |
 |---------|-------------------|
-| `runner` | `SnowCLIRunner` — invoke CLI commands via `runner.invoke(["cmd", "subcmd"])` |
+| `runner` | `SnowCLIRunner` — invoke CLI commands via `runner.invoke(["cmd", "subcmd"])`. Use `runner.invoke_via_typer(...)` for the Typer wrapper (see below). |
 | `mock_cursor` | Factory: `mock_cursor(rows, columns)` → `MockCursor`. Use this to build fake Snowflake responses. |
 | `mock_ctx` | Factory: `mock_ctx(cursor=...)` → `MockConnectionCtx`. Wraps a `mock_cursor` in a connection context. |
 | `mock_connect` | Patches `snowflake.connector.connect` to return a `mock_ctx()`. Use when you need the full connection stack mocked. |
@@ -116,6 +116,68 @@ The fixtures you'll reach for most often in unit tests:
 
 Prefer these fixtures over writing your own `@mock.patch` decorators — they
 handle common setup correctly and keep tests consistent.
+
+`runner.invoke` uses `typer.testing.CliRunner`, which unwraps to the Click
+command and never runs `SnowCliMainTyper.__call__`. For spans that live on
+that wrapper (`core.config.load` peek, `core.startup.auto_upgrade`), call
+`runner.invoke_via_typer(...)` instead.
+
+## Testing trace spans
+
+Do not assert the full `completed_spans` list. Other code will add spans,
+and a global pin will fail for the wrong owner. Scope with `CompletedSpans`
+from `tests_common.span_assert`, then assert inside that view.
+
+A command tree:
+
+```python
+from tests_common.span_assert import CompletedSpans, span
+
+CompletedSpans.from_result(mock_telemetry).under("action.app.deploy").assert_exactly(
+    span("action.app.deploy"),
+    span("action.app_pkg.deploy", parent="action.app.deploy"),
+    span("bundle", parent="action.app_pkg.deploy"),
+)
+```
+
+A prefix owned by one team, ignoring everyone else:
+
+```python
+spans = CompletedSpans.from_result(mocked_ctx).prefix("cmd.dbt.deploy.")
+spans.assert_exactly(
+    span("cmd.dbt.deploy.validate"),
+    span("cmd.dbt.deploy.upload"),
+)
+spans.assert_absent("core.config.load")
+```
+
+`span("name")` is a root. `span("name", parent="...")` is a child.
+
+A failure, on the error event (a failed run sends both events):
+
+```python
+spans = CompletedSpans.from_error(mock_connect.mocked_ctx).prefix("cmd.dbt.execute.")
+spans.assert_error("cmd.dbt.execute.process", "ProgrammingError", code=3001)
+```
+
+For spans recorded on `SnowCliMainTyper.__call__` (config peek,
+auto-upgrade), use `runner.invoke_via_typer`, not `runner.invoke`.
+
+For a command you instrument, test:
+
+1. a success path for each flag that changes the flow;
+2. one failure per phase and per step, with the original error class and code;
+3. a canary: put a marker string in every user value, including mocked server
+   responses, fail the command at each phase, and assert that the marker is in
+   no event (compare in lower case). Where the failure message can carry the
+   marker, first assert that it does, or the case cannot fail.
+
+Spans come breadth-first, so `assert_exactly` lists every depth-1 span before
+any depth-2 span. To fail one query, replace `mock_connect.mocked_ctx.execute_string`
+with a function that dispatches on the query prefix. The root `conftest.py`
+already resets metrics before each test.
+
+See `tests/test_span_assert.py` for the rest of the helper.
 
 ## Random test order
 
@@ -179,6 +241,7 @@ hatch run integration:test_core                # same, also ignores nativeapp/
 hatch run integration:test_nativeapp           # nativeapp/ only
 hatch run integration:test_container_services  # tests_using_container_services/
 hatch run integration:test_qa                  # integration and not no_qa (includes qa_only)
+hatch run integration:test_gov                 # integration, not no_qa, not qa_only
 ```
 
 Tests that already fail on `main` go in `tests_common/quarantine.txt`, one node id per line, with the date and reason after `#`. On a pull request the listed test is xfailed after the deflake retry, and the job stays green. The daily cron and pushes to `main` do not read the list, so `main` stays red until the test is fixed. A pull request that edits the test's file does not get the xfail. A listed test that passes is reported as XPASS and does not fail the job; delete that line.
@@ -190,7 +253,7 @@ hatch run integration:pytest -vv -n0 \
   tests_integration/test_dbt.py::test_dbt_deploy_with_external_access_integrations
 ```
 
-`qa_only` tests are excluded from `integration:test` / GitHub Actions and included in `integration:test_qa` (Jenkins QA). `no_qa` tests are excluded from `integration:test_qa`. The session fixture `_warm_up_spcs_compute_pool` runs only when `SNOWFLAKE_CONNECTIONS_INTEGRATION_HOST` contains `qa` (`IS_QA`).
+`qa_only` tests are excluded from `integration:test` / GitHub Actions and included in `integration:test_qa` (Jenkins QA). `no_qa` tests are excluded from `integration:test_qa`. Hatch `integration:test_gov` (`scripts/run_tests_gov.sh`, Python 3.11) is the gov suite shape: the same marker intersection as QA ∩ commercial, plus the SPCS `--ignore` used by commercial `integration:test` / preprod. Extra pytest args can be passed as `PYTEST_ARGS`. The session fixture `_warm_up_spcs_compute_pool` runs only when `SNOWFLAKE_CONNECTIONS_INTEGRATION_HOST` contains `qa` (`IS_QA`).
 
 GitHub Actions uses org secrets against a non-QA account (`integration:test_core` / `test_nativeapp`, plus a separate container-services workflow). The Jenkins RT job uses the team's QA account. Host, account, user, and credential access for that job live on the internal [Snowflake CLI Jenkins](https://snowflakecomputing.atlassian.net/wiki/spaces/EN/pages/3622371345) page — do not copy those identifiers or keys into this repository.
 

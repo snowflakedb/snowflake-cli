@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.packaging.auth_login_hint import assert_has_hint
+
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32",
     reason="RPM scriptlets are bash and run on Linux",
@@ -69,6 +71,15 @@ def _released_remove_script(tmp_path: Path, link: Path) -> Path:
     )
     path.chmod(0o755)
     return path
+
+
+def _registered_script(option: str) -> str:
+    """Name of the centos/ script the RPM build registers for an fpm option."""
+    _, rpm_invocation = _package_invocations()
+    for line in rpm_invocation.splitlines():
+        if line.strip().startswith(option + " "):
+            return Path(line.split()[1]).name
+    raise AssertionError(f"{option} is not registered in the RPM build")
 
 
 def _symlink(link: Path) -> None:
@@ -128,6 +139,7 @@ def test_after_install_creates_symlink(tmp_path: Path) -> None:
 def test_posttrans_restores_symlink_removed_by_released_postun(tmp_path: Path) -> None:
     link = tmp_path / "snow"
     install = _script(tmp_path, "after_install.sh", link)
+    posttrans = _script(tmp_path, _registered_script("--rpm-posttrans"), link)
     released_remove = _released_remove_script(tmp_path, link)
 
     subprocess.run(["bash", str(install)], check=True)
@@ -136,7 +148,7 @@ def test_posttrans_restores_symlink_removed_by_released_postun(tmp_path: Path) -
     subprocess.run(["bash", str(released_remove)], check=True)
     assert not link.exists()
 
-    subprocess.run(["bash", str(install)], check=True)
+    subprocess.run(["bash", str(posttrans)], check=True)
     assert link.is_symlink()
     assert link.readlink() == Path("/usr/lib/snowflake/snowflake-cli/snow")
 
@@ -145,5 +157,71 @@ def test_rpm_package_recreates_symlink_in_posttrans() -> None:
     deb_invocation, rpm_invocation = _package_invocations()
 
     assert "--rpm-posttrans" in rpm_invocation
-    assert "centos/after_install.sh" in rpm_invocation
+    assert _registered_script("--rpm-posttrans") == "after_posttrans.sh"
     assert "--rpm-posttrans" not in deb_invocation
+
+
+def test_after_install_prints_hint_and_creates_symlink(tmp_path: Path) -> None:
+    link = tmp_path / "snow"
+    script = _script(tmp_path, "after_install.sh", link)
+
+    result = subprocess.run(
+        ["bash", str(script)], check=True, capture_output=True, text=True
+    )
+
+    assert_has_hint(result.stdout)
+    assert link.is_symlink()
+
+
+def test_after_install_succeeds_when_stdout_is_closed(tmp_path: Path) -> None:
+    link = tmp_path / "snow"
+    script = _script(tmp_path, "after_install.sh", link)
+
+    result = subprocess.run(
+        f"bash {shlex.quote(str(script))} >&-", shell=True, check=False
+    )
+
+    assert result.returncode == 0
+    assert link.is_symlink()
+
+
+def test_post_and_posttrans_print_hint_once(tmp_path: Path) -> None:
+    link = tmp_path / "snow"
+    post = _script(tmp_path, _registered_script("--after-install"), link)
+    posttrans = _script(tmp_path, _registered_script("--rpm-posttrans"), link)
+
+    output = ""
+    for script in (post, posttrans):
+        result = subprocess.run(
+            ["bash", str(script)], check=True, capture_output=True, text=True
+        )
+        output += result.stdout
+
+    assert_has_hint(output, times=1)
+    assert link.is_symlink()
+
+
+def test_posttrans_creates_symlink_without_hint(tmp_path: Path) -> None:
+    link = tmp_path / "snow"
+    posttrans = _script(tmp_path, _registered_script("--rpm-posttrans"), link)
+
+    result = subprocess.run(
+        ["bash", str(posttrans)], check=True, capture_output=True, text=True
+    )
+
+    assert "auth login" not in result.stdout
+    assert link.is_symlink()
+    assert link.readlink() == Path("/usr/lib/snowflake/snowflake-cli/snow")
+
+
+def test_post_and_posttrans_create_the_symlink_the_same_way() -> None:
+    def symlink_lines(name: str) -> list[str]:
+        lines = (CENTOS_SCRIPTS / name).read_text(encoding="utf-8").splitlines()
+        return [
+            line
+            for line in lines
+            if line.startswith(("SNOWFLAKE_CLI_", "rm -f ", "ln -s "))
+        ]
+
+    assert symlink_lines("after_install.sh") == symlink_lines("after_posttrans.sh")
+    assert len(symlink_lines("after_posttrans.sh")) == 4

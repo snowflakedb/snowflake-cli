@@ -58,15 +58,6 @@ _COMMAND_DOCS_MIGRATION_PENDING_PATHS: frozenset[tuple[str, ...]] = frozenset(
         ("app", "open"),
         ("app", "teardown"),
         ("app", "validate"),
-        # bundle
-        ("bundle", "alter"),
-        ("bundle", "cancel"),
-        ("bundle", "create"),
-        ("bundle", "delete"),
-        ("bundle", "execute"),
-        ("bundle", "history"),
-        ("bundle", "list"),
-        ("bundle", "status"),
         # dcm — early-access commands that exist only on the dcm-early-access
         # line and have no prod-docs pages yet.
         ("dcm", "compile"),
@@ -159,7 +150,7 @@ def _iter_terminal_commands(
         (("cortex", "complete"), False),
         (("git", "setup"), False),
         (("app", "deploy"), True),
-        (("bundle", "create"), True),
+        (("bundle", "create"), False),
         (("spcs", "service", "remote-build"), True),
         (("spcs", "service", "list"), False),
         (("upgrade",), False),

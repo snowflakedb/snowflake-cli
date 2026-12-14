@@ -45,7 +45,7 @@ dependencies = [
   "requests==2.33.0",
   "requirements-parser==0.13.0",
   "rich==14.0.0",
-  "setuptools==84.0.0",
+  "setuptools==84.2.1",
   "snowflake-connector-python[secure-local-storage]==4.8.1",
   'snowflake-snowpark-python==1.53.0',
   "snowflake.core==1.10.0",
@@ -202,6 +202,12 @@ test_container_services = [
 test_qa = [
   "pytest -m 'integration and not no_qa' -n5 --dist=worksteal --deflake-test-type=integration tests_integration/ {args}",
 ]
+# hatch integration:test_gov. Suite shape only — no -k.
+# SPCS --ignore matches commercial `test` (preprod collection parity).
+# --maxfail=0 -n6 match the current gov runner. Extra args via {args}.
+test_gov = [
+  'pytest -m "integration and not no_qa and not qa_only" --maxfail=0 -n6 --dist=worksteal --deflake-test-type=integration --ignore=tests_integration/tests_using_container_services --durations=25 tests_integration/ {args}',
+]
 # Passthrough for a single nodeid. `python -m pytest` avoids hatch expanding
 # a script named pytest into itself. Omit --deflake-test-type so the first
 # failure stays visible during diagnosis.
@@ -214,19 +220,18 @@ pre-install-commands = [
 ]
 features = ["development"]
 
-# Local connector 5 check for snow auth login.
+# Connector 5 checks that cannot share the default env.
 # Hatch syncs this env back to the project pins (connector 4, Snowpark, protobuf < 6)
-# before every command, so the swap has to live in the script. Snowpark's
-# connector < 5 pin is what blocks a normal install of connector 5.1.0.
+# before every command, so each script swaps the connector itself. Snowpark and
+# snowflake-ml-python pin connector < 5, so a normal install of connector 5 fails
+# while they are present.
 [tool.hatch.envs.ud-local]
 python = "3.11"
 features = ["development"]
 
 [tool.hatch.envs.ud-local.scripts]
-test-login = [
-  "python -m pip uninstall -y snowflake-snowpark-python snowflake-connector-python",
-  "python -m pip install 'snowflake-connector-python==5.1.0' 'protobuf==6.32.1'",
-  "python -m pytest tests/auth/test_login.py -q --tb=short",
+test-unit = [
+  "python scripts/run_ud_unit_tests.py",
 ]
 
 [tool.hatch.envs.ud.scripts]
@@ -236,7 +241,8 @@ check = [
   'echo "$(python -c "import site; print(site.getsitepackages()[0])")/snowflake/connector"',
   'rm -rf "$(python -c "import site; print(site.getsitepackages()[0])")/snowflake/connector"',
   'ls .hatch/ud/lib/python3.12/site-packages/snowflake',
-  'pip install "git+https://github.com/snowflakedb/drivers@{env:UD_BRANCH:main}#subdirectory=python"',
+  # Latest released connector 5 (prebuilt wheels from PyPI).
+  'pip install "snowflake-connector-python>=5,<6"',
   "python -c \"from packaging.version import Version; import snowflake.connector; v = Version(snowflake.connector.__version__); assert v.major >= 5, 'Expected snowflake-connector-python >= 5, got ' + str(v)\"",
   'pytest -m "integration and not qa_only and not no_ud" -n8 --maxfail=1000 --dist=worksteal --ignore=tests_integration/tests_using_container_services --ignore=tests_integration/nativeapp tests_integration/ {args}'
 ]
