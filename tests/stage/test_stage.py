@@ -11,9 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import base64
 import glob
+import json
 import os
+import re
+import sys
 import threading
+import types
 from io import StringIO
 from pathlib import Path
 from typing import Optional
@@ -23,6 +28,10 @@ from unittest.mock import MagicMock
 import pytest
 from snowflake.cli._plugins.git.manager import GitManager
 from snowflake.cli._plugins.stage.manager import (
+    PYTHON_EXECUTION_BASE_PACKAGES,
+    PYTHON_EXECUTION_HANDLER,
+    PYTHON_EXECUTION_PROCEDURE_NAME_PREFIX,
+    PYTHON_EXECUTION_RUNTIME_VERSION,
     STAGE_UPLOAD_WORKERS_ENV_VAR,
     StageManager,
     TemporaryDirectory,
@@ -1376,12 +1385,39 @@ def test_execute_from_user_stage(
         assert f"Executing SQL file: {expected_file}" in caplog.messages
 
 
-@mock.patch(f"{STAGE_MANAGER}.execute_query")
-@mock.patch(f"{STAGE_MANAGER}._bootstrap_snowpark_execution_environment")
-@mock.patch(f"{STAGE_MANAGER}.snowpark_session")
-def test_execute_with_variables(
-    mock_snowpark_session, mock_bootstrap, mock_execute, mock_cursor, runner
+PYTHON_PROCEDURE_NAME = f"{PYTHON_EXECUTION_PROCEDURE_NAME_PREFIX}_test"
+# the real generator, captured before the autouse fixture below patches it
+_new_python_procedure_name = StageManager._new_python_procedure_name  # noqa: SLF001
+
+
+@pytest.fixture(autouse=True)
+def _fixed_python_procedure_name():
+    """The real procedure name has a random suffix; pin it for stable assertions."""
+    with mock.patch.object(
+        StageManager, "_new_python_procedure_name", return_value=PYTHON_PROCEDURE_NAME
+    ):
+        yield
+
+
+def _python_call(
+    file_path: str,
+    variables: Optional[dict] = None,
+    packages: Optional[list] = None,
 ):
+    """Expected `execute_query` call for executing a Python file on a stage."""
+    return mock.call(
+        StageManager._build_python_execution_query(  # noqa: SLF001
+            file_path,
+            variables or {},
+            packages or list(PYTHON_EXECUTION_BASE_PACKAGES),
+            PYTHON_PROCEDURE_NAME,
+        )
+    )
+
+
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+@mock.patch(f"{STAGE_MANAGER}._check_for_requirements_file", return_value=[])
+def test_execute_with_variables(mock_requirements, mock_execute, mock_cursor, runner):
     mock_execute.return_value = mock_cursor(
         [{"name": "exe/s1.sql"}, {"name": "exe/s2.py"}], []
     )
@@ -1410,18 +1446,17 @@ def test_execute_with_variables(
         mock.call(
             f"execute immediate from @exe/s1.sql using (key1=>'string value', key2=>1, KEY3=>TRUE, key4=>NULL, key5=>'var=value')"
         ),
+        _python_call(
+            "@exe/s2.py",
+            variables={
+                "key1": "string value",
+                "key2": "1",
+                "KEY3": "TRUE",
+                "key4": "NULL",
+                "key5": "var=value",
+            },
+        ),
     ]
-    mock_bootstrap.return_value.assert_called_once_with(
-        "@exe/s2.py",
-        {
-            "key1": "string value",
-            "key2": "1",
-            "KEY3": "TRUE",
-            "key4": "NULL",
-            "key5": "var=value",
-        },
-        session=mock_snowpark_session,
-    )
 
 
 @mock.patch(f"{STAGE_MANAGER}.execute_query")
@@ -1513,25 +1548,24 @@ def test_execute_no_files_for_stage_path(
 
 
 @mock.patch(f"{STAGE_MANAGER}.execute_query")
-@mock.patch(f"{STAGE_MANAGER}._bootstrap_snowpark_execution_environment")
-@mock.patch(f"{STAGE_MANAGER}.snowpark_session")
-def test_execute_stop_on_error(
-    mock_snowpark_session, mock_bootstrap, mock_execute, mock_cursor, runner
-):
+@mock.patch(f"{STAGE_MANAGER}._check_for_requirements_file", return_value=[])
+def test_execute_stop_on_error(mock_requirements, mock_execute, mock_cursor, runner):
     error_message = "Error"
+    # files are executed in alphabetical order of their names
     mock_execute.side_effect = [
         mock_cursor(
             [
                 {"name": "exe/s1.sql"},
-                {"name": "exe/p1.py"},
+                {"name": "exe/z1.py"},
                 {"name": "exe/s2.sql"},
-                {"name": "exe/p2.py"},
+                {"name": "exe/a1.py"},
                 {"name": "exe/s3.sql"},
             ],
             [],
         ),
-        mock_cursor([{"1": 1}], []),
-        ProgrammingError(error_message),
+        mock_cursor([{"1": 1}], []),  # a1.py
+        mock_cursor([{"1": 1}], []),  # s1.sql
+        ProgrammingError(error_message),  # s2.sql
     ]
 
     result = runner.invoke(["stage", "execute", "exe"])
@@ -1539,29 +1573,42 @@ def test_execute_stop_on_error(
 
     assert mock_execute.mock_calls == [
         mock.call("ls @exe", cursor_class=DictCursor),
-        mock.call(f"execute immediate from @exe/s1.sql"),
-        mock.call(f"execute immediate from @exe/s2.sql"),
-    ]
-    assert mock_bootstrap.return_value.mock_calls == [
-        mock.call("@exe/p1.py", {}, session=mock_snowpark_session),
-        mock.call("@exe/p2.py", {}, session=mock_snowpark_session),
+        _python_call("@exe/a1.py"),
+        mock.call("execute immediate from @exe/s1.sql"),
+        mock.call("execute immediate from @exe/s2.sql"),
     ]
     assert error_message in result.output
 
 
 @mock.patch(f"{STAGE_MANAGER}.execute_query")
-@mock.patch(f"{STAGE_MANAGER}._bootstrap_snowpark_execution_environment")
-@mock.patch(f"{STAGE_MANAGER}.snowpark_session")
+@mock.patch(f"{STAGE_MANAGER}._check_for_requirements_file", return_value=[])
+def test_execute_stop_on_python_error(
+    mock_requirements, mock_execute, mock_cursor, runner
+):
+    mock_execute.side_effect = [
+        mock_cursor([{"name": "exe/p1.py"}, {"name": "exe/p2.py"}], []),
+        ProgrammingError("Python boom"),
+    ]
+
+    result = runner.invoke(["stage", "execute", "exe"])
+
+    assert result.exit_code == 1
+    assert "Python boom" in result.output
+    assert mock_execute.mock_calls == [
+        mock.call("ls @exe", cursor_class=DictCursor),
+        _python_call("@exe/p1.py"),
+    ]
+
+
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+@mock.patch(f"{STAGE_MANAGER}._check_for_requirements_file", return_value=[])
 def test_execute_continue_on_error(
-    mock_snowpark_session,
-    mock_bootstrap,
+    mock_requirements,
     mock_execute,
     mock_cursor,
     runner,
     os_agnostic_snapshot,
 ):
-    from snowflake.snowpark.exceptions import SnowparkSQLException
-
     mock_execute.side_effect = [
         mock_cursor(
             [
@@ -1573,12 +1620,12 @@ def test_execute_continue_on_error(
             ],
             [],
         ),
-        mock_cursor([{"1": 1}], []),
-        ProgrammingError("Error"),
-        mock_cursor([{"3": 3}], []),
+        mock_cursor([{"1": 1}], []),  # p1.py
+        ProgrammingError("Test error"),  # p2.py
+        mock_cursor([{"1": 1}], []),  # s1.sql
+        ProgrammingError("Error"),  # s2.sql
+        mock_cursor([{"3": 3}], []),  # s3.sql
     ]
-
-    mock_bootstrap.return_value.side_effect = ["ok", SnowparkSQLException("Test error")]
 
     result = runner.invoke(["stage", "execute", "exe", "--on-error", "continue"])
 
@@ -1586,15 +1633,317 @@ def test_execute_continue_on_error(
     assert result.output == os_agnostic_snapshot
     assert mock_execute.mock_calls == [
         mock.call("ls @exe", cursor_class=DictCursor),
+        _python_call("@exe/p1.py"),
+        _python_call("@exe/p2.py"),
         mock.call(f"execute immediate from @exe/s1.sql"),
         mock.call(f"execute immediate from @exe/s2.sql"),
         mock.call(f"execute immediate from @exe/s3.sql"),
     ]
 
-    assert mock_bootstrap.return_value.mock_calls == [
-        mock.call("@exe/p1.py", {}, session=mock_snowpark_session),
-        mock.call("@exe/p2.py", {}, session=mock_snowpark_session),
+
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+def test_execute_empty_stage(mock_execute, mock_cursor, runner):
+    mock_execute.return_value = mock_cursor([], [])
+
+    result = runner.invoke(["stage", "execute", "exe"])
+
+    assert result.exit_code == 1
+    assert "No files found on stage '@exe'" in result.output
+
+
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+@mock.patch(
+    f"{STAGE_MANAGER}._check_for_requirements_file", return_value=["aaa", "bbb"]
+)
+def test_execute_python_uses_requirements_as_packages(
+    mock_requirements, mock_execute, mock_cursor, runner
+):
+    mock_execute.return_value = mock_cursor([{"name": "exe/p1.py"}], [])
+
+    result = runner.invoke(["stage", "execute", "exe"])
+
+    assert result.exit_code == 0, result.output
+    assert mock_requirements.call_count == 1
+    assert mock_execute.mock_calls == [
+        mock.call("ls @exe", cursor_class=DictCursor),
+        _python_call(
+            "@exe/p1.py",
+            packages=[*PYTHON_EXECUTION_BASE_PACKAGES, "aaa", "bbb"],
+        ),
     ]
+
+
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+@mock.patch(f"{STAGE_MANAGER}._check_for_requirements_file", return_value=[])
+def test_execute_python_uses_a_new_procedure_name_per_file(
+    mock_requirements, mock_execute, mock_cursor, runner
+):
+    mock_execute.return_value = mock_cursor(
+        [{"name": "exe/p1.py"}, {"name": "exe/p2.py"}], []
+    )
+
+    with mock.patch.object(
+        StageManager, "_new_python_procedure_name", side_effect=["proc_1", "proc_2"]
+    ):
+        result = runner.invoke(["stage", "execute", "exe"])
+
+    assert result.exit_code == 0, result.output
+    _, first, second = mock_execute.mock_calls
+    assert "CREATE TEMPORARY PROCEDURE proc_1(" in first.args[0]
+    assert "CALL proc_1('@exe/p1.py'" in first.args[0]
+    assert "CREATE TEMPORARY PROCEDURE proc_2(" in second.args[0]
+    assert "CALL proc_2('@exe/p2.py'" in second.args[0]
+
+
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+def test_execute_sql_does_not_look_for_requirements(mock_execute, mock_cursor, runner):
+    mock_execute.return_value = mock_cursor([{"name": "exe/s1.sql"}], [])
+
+    with mock.patch(
+        f"{STAGE_MANAGER}._check_for_requirements_file"
+    ) as mock_requirements:
+        result = runner.invoke(["stage", "execute", "exe"])
+
+    assert result.exit_code == 0, result.output
+    mock_requirements.assert_not_called()
+
+
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+@mock.patch(f"{STAGE_MANAGER}._check_for_requirements_file", return_value=[])
+def test_execute_python_does_not_need_snowpark_client(
+    mock_requirements, mock_execute, mock_cursor, runner
+):
+    """Python files run on the Snowflake side, so the client-side Snowpark package
+    must not be imported at all."""
+    mock_execute.return_value = mock_cursor([{"name": "exe/p1.py"}], [])
+
+    with mock.patch.dict(
+        sys.modules,
+        {
+            "snowflake.snowpark": None,
+            "snowflake.snowpark.session": None,
+            "snowflake.snowpark.functions": None,
+            "snowflake.snowpark.exceptions": None,
+        },
+    ):
+        result = runner.invoke(["stage", "execute", "exe"])
+
+    assert result.exit_code == 0, result.output
+    assert mock_execute.mock_calls[-1] == _python_call("@exe/p1.py")
+
+
+class TestBuildPythonExecutionQuery:
+    @staticmethod
+    def _build(file_path, variables, packages, procedure_name=PYTHON_PROCEDURE_NAME):
+        return StageManager._build_python_execution_query(  # noqa: SLF001
+            file_path, variables, packages, procedure_name
+        )
+
+    @staticmethod
+    def _decode_variables(query: str) -> dict:
+        match = re.search(r"CALL \w+\('[^']*', '([^']*)'\)$", query)
+        assert match, query
+        return json.loads(base64.b64decode(match.group(1)))
+
+    def test_query_shape(self):
+        query = self._build(
+            "@db.schema.stage/dir/script.py",
+            {"key": "value"},
+            ["snowflake-snowpark-python", "snowflake.core", "aaa"],
+        )
+
+        assert query.startswith(
+            f"CREATE TEMPORARY PROCEDURE {PYTHON_PROCEDURE_NAME}"
+            "(file_path VARCHAR, variables VARCHAR)\n"
+            "RETURNS VARCHAR\n"
+            "LANGUAGE PYTHON\n"
+            f"RUNTIME_VERSION = '{PYTHON_EXECUTION_RUNTIME_VERSION}'\n"
+            "PACKAGES = ('snowflake-snowpark-python', 'snowflake.core', 'aaa')\n"
+            "HANDLER = 'run'\n"
+            "EXECUTE AS OWNER\n"
+            "AS $$\n"
+        )
+        assert PYTHON_EXECUTION_HANDLER in query
+        encoded_variables = base64.b64encode(b'{"key": "value"}').decode()
+        assert query.endswith(
+            f"$$;\nCALL {PYTHON_PROCEDURE_NAME}("
+            "'@db.schema.stage/dir/script.py', "
+            f"'{encoded_variables}')"
+        )
+
+    def test_query_is_two_statements_for_the_connector(self):
+        # execute_query goes through execute_stream, which splits on `;`: the
+        # procedure definition and the call, whatever the variables contain.
+        query = self._build("@exe/p1.py", {"k": "v;v"}, ["aaa"])
+
+        statements = [s for s, _ in split_statements(StringIO(query))]
+
+        assert len(statements) == 2
+        assert statements[0].startswith("CREATE TEMPORARY PROCEDURE ")
+        assert statements[1].startswith(f"CALL {PYTHON_PROCEDURE_NAME}(")
+
+    def test_generated_procedure_names_are_unique_valid_identifiers(self):
+        names = {_new_python_procedure_name() for _ in range(100)}
+
+        assert len(names) == 100
+        for name in names:
+            assert re.fullmatch(
+                rf"{PYTHON_EXECUTION_PROCEDURE_NAME_PREFIX}_[0-9a-f]{{16}}", name
+            )
+
+    def test_adds_stage_prefix(self):
+        query = self._build("exe/p1.py", {}, ["aaa"])
+
+        assert f"CALL {PYTHON_PROCEDURE_NAME}('@exe/p1.py', " in query
+
+    @pytest.mark.parametrize(
+        "variables",
+        [
+            {},
+            {"a": "b"},
+            {"quote": "it's", "double": 'say "hi"', "slash": "a\\b", "end": "x\\"},
+            {"multi": "line1\nline2", "unicode": "zażółć", "semicolon": "a;b"},
+            {"injection": "'); DROP TABLE t; --"},
+        ],
+    )
+    def test_variables_survive_sql_literal_escaping(self, variables):
+        query = self._build("@exe/p1.py", variables, ["aaa"])
+
+        assert self._decode_variables(query) == variables
+        # nothing but base64 characters may reach the SQL literal
+        assert "DROP TABLE" not in query.split("CALL", 1)[1]
+
+    def test_file_path_is_escaped_as_string_literal(self):
+        query = self._build("@exe/it's.py", {}, ["aaa"])
+
+        assert f"CALL {PYTHON_PROCEDURE_NAME}('@exe/it''s.py', " in query
+
+    def test_package_names_are_escaped_as_string_literals(self):
+        query = self._build("@exe/p1.py", {}, ["evil'); DROP TABLE t; --"])
+
+        assert "PACKAGES = ('evil''); DROP TABLE t; --')\n" in query
+
+
+class TestPythonExecutionHandler:
+    """Runs the handler source locally with a fake `SnowflakeFile`."""
+
+    @staticmethod
+    def _load_handler(files: dict):
+        class _FakeFile:
+            def __init__(self, content):
+                self._content = content
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._content
+
+        class _FakeSnowflakeFile:
+            opened: list = []
+
+            @classmethod
+            def open(cls, path, **kwargs):  # noqa: A003
+                cls.opened.append((path, kwargs))
+                return _FakeFile(files[path])
+
+        fake_files_module = types.ModuleType("snowflake.snowpark.files")
+        fake_files_module.SnowflakeFile = _FakeSnowflakeFile  # type: ignore[attr-defined]
+        namespace: dict = {}
+        with mock.patch.dict(
+            sys.modules, {"snowflake.snowpark.files": fake_files_module}
+        ):
+            exec(PYTHON_EXECUTION_HANDLER, namespace)
+        return namespace["run"], _FakeSnowflakeFile
+
+    @staticmethod
+    def _encode(variables: dict) -> str:
+        return base64.b64encode(json.dumps(variables).encode()).decode()
+
+    def test_executes_script_with_variables_in_environment(self, monkeypatch):
+        # restores the variable after the test, whatever the handler does
+        monkeypatch.setenv("SNOWCLI_TEST_VAR", "original")
+        probe = types.SimpleNamespace(calls=[])
+        monkeypatch.setitem(sys.modules, "snowcli_test_probe", probe)
+        script = (
+            "import os\n"
+            "import snowcli_test_probe\n"
+            "snowcli_test_probe.calls.append((os.environ['SNOWCLI_TEST_VAR'], __name__))\n"
+        )
+        run, snowflake_file = self._load_handler({"@exe/p1.py": script})
+
+        return_value = run(
+            None, "@exe/p1.py", self._encode({"SNOWCLI_TEST_VAR": 'it\'s "ok"'})
+        )
+
+        assert return_value == "OK"
+        assert probe.calls == [('it\'s "ok"', "__main__")]
+        assert snowflake_file.opened == [("@exe/p1.py", {"require_scoped_url": False})]
+
+    def test_script_sees_os_and_json_without_importing_them(self, monkeypatch):
+        # The previous implementation executed the script in a namespace that
+        # already had `os` and `json`, so scripts reading `-D` variables from
+        # `os.environ` never needed to import them.
+        monkeypatch.delenv("SNOWCLI_TEST_VAR", raising=False)
+        probe = types.SimpleNamespace(calls=[])
+        monkeypatch.setitem(sys.modules, "snowcli_test_probe", probe)
+        script = (
+            "import snowcli_test_probe\n"
+            "snowcli_test_probe.calls.append(\n"
+            "    json.dumps({'value': os.environ['SNOWCLI_TEST_VAR']})\n"
+            ")\n"
+        )
+        run, _ = self._load_handler({"@exe/p1.py": script})
+
+        run(None, "@exe/p1.py", self._encode({"SNOWCLI_TEST_VAR": "x"}))
+
+        assert probe.calls == ['{"value": "x"}']
+
+    def test_script_functions_see_top_level_imports_and_each_other(self):
+        script = (
+            "import sys\n"
+            "def helper():\n"
+            "    return 'ok'\n"
+            "def main():\n"
+            "    sys.modules['snowcli_test_result'] = helper()\n"
+            "main()\n"
+        )
+        run, _ = self._load_handler({"@exe/p1.py": script})
+
+        run(None, "@exe/p1.py", self._encode({}))
+
+        assert sys.modules.pop("snowcli_test_result") == "ok"
+
+    def test_script_error_propagates(self):
+        run, _ = self._load_handler({"@exe/p1.py": "raise ValueError('boom')\n"})
+
+        with pytest.raises(ValueError, match="boom"):
+            run(None, "@exe/p1.py", self._encode({}))
+
+    def test_script_syntax_error_mentions_the_stage_file(self):
+        run, _ = self._load_handler({"@exe/p1.py": "def broken(:\n"})
+
+        with pytest.raises(SyntaxError) as excinfo:
+            run(None, "@exe/p1.py", self._encode({}))
+
+        assert excinfo.value.filename == "@exe/p1.py"
+
+
+def test_python_execution_packages_are_deduplicated():
+    sm = StageManager()
+    with mock.patch.object(
+        sm,
+        "_check_for_requirements_file",
+        return_value=["snowflake.core", "aaa", "aaa", "bbb"],
+    ):
+        packages = sm._python_execution_packages(  # noqa: SLF001
+            StagePath.from_stage_str("@exe/")
+        )
+
+    assert packages == [*PYTHON_EXECUTION_BASE_PACKAGES, "aaa", "bbb"]
 
 
 @mock.patch("snowflake.connector.connect")

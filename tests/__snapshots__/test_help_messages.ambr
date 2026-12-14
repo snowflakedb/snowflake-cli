@@ -11347,9 +11347,6 @@
   | command.                                                                     |
   +------------------------------------------------------------------------------+
   +- Usage notes ----------------------------------------------------------------+
-  | Note: Snowflake CLI does not support executing Python files for Python       |
-  | versions 3.12 and above.                                                     |
-  |                                                                              |
   | You can use glob-like patterns to filter the files, such as                  |
   | @my_repo/branches/main/*.sql and @my_repo/branches/main/dev/*. The command   |
   | only executes files with a .sql extension.                                   |
@@ -17840,9 +17837,6 @@
   | command.                                                                     |
   +------------------------------------------------------------------------------+
   +- Usage notes ----------------------------------------------------------------+
-  | Note: Snowflake CLI does not support executing Python files for Python       |
-  | versions 3.12 and above.                                                     |
-  |                                                                              |
   | The command searches for files with a .sql extension in the specified        |
   | STAGE_PATH and executes EXECUTE IMMEDIATE on each of them. STAGE_PATH can    |
   | be:                                                                          |
