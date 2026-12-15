@@ -284,7 +284,7 @@ def test_read_last_version(named_temporary_file):
 )
 @patch("snowflake.cli._app.version_check._VersionCache._get_version_from_pypi")
 @patch("snowflake.cli._app.version_check._VersionCache._get_version_from_brew")
-@patch("snowflake.cli._app.version_check.time.time")
+@patch("snowflake.cli._app.version_check.time")
 def test_read_last_version_and_updates_it(
     mock_time,
     mock_brew,
@@ -294,7 +294,7 @@ def test_read_last_version_and_updates_it(
     brew_version,
     expected,
 ):
-    mock_time.side_effect = cycle((2 * 60 * 60, 120))
+    mock_time.time.side_effect = cycle((2 * 60 * 60, 120))
     mock_pypi.return_value = pypi_version
     mock_brew.return_value = brew_version
 

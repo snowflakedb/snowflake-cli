@@ -30,7 +30,7 @@ jobs:
         id: python
         run: |
           if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo 'python=["3.11", "3.12", "3.13"]' >> "$GITHUB_OUTPUT"
+            echo 'python=["3.11", "3.12", "3.13", "3.14"]' >> "$GITHUB_OUTPUT"
           else
             # Oldest supported version. Scheduled and dispatched runs cover the rest of the range.
             echo 'python=["3.11"]' >> "$GITHUB_OUTPUT"

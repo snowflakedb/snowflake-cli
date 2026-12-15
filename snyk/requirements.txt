@@ -46,7 +46,7 @@ python-dateutil==2.9.0.post0
 python-dotenv==1.2.2
 pytz==2025.2
 pywin32-ctypes==0.2.3 ; sys_platform == 'win32'
-pyyaml==6.0.2
+pyyaml==6.0.3
 requests==2.33.0
 requirements-parser==0.13.0
 rich==14.0.0

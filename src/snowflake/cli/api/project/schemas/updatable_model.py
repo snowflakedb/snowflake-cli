@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, Optional
@@ -38,6 +39,23 @@ def _is_templated(info: ValidationInfo, value: Any) -> bool:
         and isinstance(value, str)
         and PROJECT_TEMPLATE_START in value
     )
+
+
+def _own_annotations(class_: type) -> Dict[str, Any]:
+    """
+    Annotations declared on `class_` itself, not inherited ones.
+
+    Since Python 3.14 (PEP 649) a class `__dict__` has no `__annotations__`
+    entry; annotations are evaluated lazily. Only the field names are used, so
+    names that cannot be resolved yet (forward references) are left unresolved.
+    """
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return annotationlib.get_annotations(
+            class_, format=annotationlib.Format.FORWARDREF
+        )
+    return class_.__dict__.get("__annotations__", {})
 
 
 _initial_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
@@ -120,7 +138,7 @@ class UpdatableModel(BaseModel):
         private_attrs = set()
         for class_ in reversed(cls.__mro__):
             class_dict = class_.__dict__
-            field_annotations.update(class_dict.get("__annotations__", {}))
+            field_annotations.update(_own_annotations(class_))
 
             if "model_fields" in class_dict and class_.model_fields:
                 # This means the class dict has already been processed by Pydantic
