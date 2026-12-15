@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Dict, List, Optional, TypedDict
+from typing import Any, Dict, Iterator, List, Optional, TypedDict
 
 import yaml
 from snowflake.cli._plugins.dbt.constants import (
@@ -35,6 +35,7 @@ from snowflake.cli._plugins.dbt.constants import (
     WRITEBACK_CLAUSE,
 )
 from snowflake.cli._plugins.dbt.exclusions import DeployExclusions
+from snowflake.cli._plugins.dbt.run_logs import DbtRunLogsClient
 from snowflake.cli._plugins.object.manager import ObjectManager
 from snowflake.cli._plugins.stage.manager import StageManager
 from snowflake.cli.api.cli_global_context import get_cli_context, span
@@ -867,6 +868,16 @@ class DBTManager(SqlExecutionMixin):
             target_env_file.unlink()
         with target_env_file.open(mode="w") as tfd:
             tfd.write(content)
+
+    def get_run_log(self, query_id: str) -> str:
+        """Returns the log of the finished dbt project execution ``query_id``."""
+        return DbtRunLogsClient(self._conn).read(query_id)
+
+    def follow_run_log(
+        self, query_id: str, from_offset: Optional[str]
+    ) -> Iterator[str]:
+        """Yields the log of the dbt project execution ``query_id`` line by line until it ends."""
+        return DbtRunLogsClient(self._conn).follow(query_id, from_offset)
 
     @span("cmd.dbt.execute.process")
     def execute(

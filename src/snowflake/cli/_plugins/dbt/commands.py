@@ -56,13 +56,14 @@ from snowflake.cli.api.commands.overrideable_parameter import OverrideableOption
 from snowflake.cli.api.commands.snow_typer import SnowTyperFactory
 from snowflake.cli.api.console.console import cli_console
 from snowflake.cli.api.constants import ObjectType
-from snowflake.cli.api.exceptions import CliError
+from snowflake.cli.api.exceptions import CliArgumentError, CliError
 from snowflake.cli.api.feature_flags import FeatureFlag
 from snowflake.cli.api.identifiers import FQN
 from snowflake.cli.api.output.types import (
     CommandResult,
     MessageResult,
     QueryResult,
+    StreamResult,
 )
 from snowflake.cli.api.secure_path import SecurePath
 
@@ -986,6 +987,100 @@ def deploy_dbt(
             exclude=exclude,
             exclude_gitignore=exclude_gitignore,
         )
+    )
+
+
+@app.command(
+    "logs",
+    requires_connection=True,
+    hidden=not FeatureFlag.ENABLE_DBT_LOGS.is_enabled(),
+    docs=CommandDocs(
+        related=_DBT_BASE_RELATED
+        + (
+            link(
+                "/developer-guide/snowflake-cli/command-reference/dbt-commands/execute/overview"
+            ),
+        ),
+        usage_notes=(
+            plain_text(
+                "Prints the log of a dbt project execution, identified by its query "
+                "ID. Without ",
+                code("--follow"),
+                ", the execution must have finished, and the command prints the "
+                "same log as ",
+                code("SYSTEM$GET_DBT_LOG"),
+                ".",
+            ),
+            plain_text(
+                "With ",
+                code("--follow"),
+                ", the command streams the log of a running execution until it "
+                "finishes, and prints the log of a finished one. Use ",
+                code("--from-offset"),
+                " to start the stream partway into the log, for example to resume "
+                "a stream that stopped.",
+            ),
+            plain_text(
+                "Reading the log requires MONITOR on the dbt project the execution "
+                "came from.",
+            ),
+        ),
+        examples=(
+            Example(
+                description=plain_text("Save the log of a finished execution:"),
+                command="snow dbt logs 01b2c3d4-0000-1111-0000-000123456789 > ./dbt.log",
+            ),
+            Example(
+                description=plain_text("Stream the log of a running execution:"),
+                command="snow dbt logs 01b2c3d4-0000-1111-0000-000123456789 --follow",
+            ),
+            Example(
+                description=plain_text(
+                    "Resume a lost stream from the value its error message printed, "
+                    "appending to a file:"
+                ),
+                command=(
+                    "snow dbt logs 01b2c3d4-0000-1111-0000-000123456789 --follow "
+                    "--from-offset MV8xOjE1ODYx >> ./dbt.log"
+                ),
+            ),
+        ),
+    ),
+)
+def logs(
+    query_id: str = typer.Argument(
+        ...,
+        help="Query ID of the dbt project execution, as printed by "
+        "`snow dbt execute --run-async`.",
+        show_default=False,
+        hidden=not FeatureFlag.ENABLE_DBT_LOGS.is_enabled(),
+    ),
+    follow: bool = typer.Option(
+        False,
+        "--follow",
+        help="Stream the log while the execution runs, until it finishes.",
+        hidden=not FeatureFlag.ENABLE_DBT_LOGS.is_enabled(),
+    ),
+    from_offset: Optional[str] = typer.Option(
+        None,
+        "--from-offset",
+        show_default=False,
+        help="Byte offset in the log to start streaming from, or the value a lost "
+        "stream printed. Requires --follow.",
+        hidden=not FeatureFlag.ENABLE_DBT_LOGS.is_enabled(),
+    ),
+    **options,
+) -> CommandResult:
+    """Prints the log of a dbt project execution."""
+    if from_offset is not None and not follow:
+        raise CliArgumentError("--from-offset requires --follow.")
+    if from_offset is not None and from_offset.startswith("-"):
+        raise CliArgumentError("--from-offset must not be negative.")
+    manager = DBTManager()
+    if not follow:
+        return MessageResult(manager.get_run_log(query_id))
+    return StreamResult(
+        MessageResult(line) for line in manager.follow_run_log(query_id, from_offset)
     )
 
 

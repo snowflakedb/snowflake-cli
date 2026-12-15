@@ -9346,6 +9346,68 @@
   
   '''
 # ---
+# name: test_help_messages[dbt.logs]
+  '''
+                                                                                  
+   Usage: root dbt logs [OPTIONS] QUERY_ID [global options] [connection options]  
+                                                                                  
+   Prints the log of a dbt project execution.                                     
+                                                                                  
+  +- Options --------------------------------------------------------------------+
+  | --help  -h        Show this message and exit.                                |
+  +------------------------------------------------------------------------------+
+  +- Global and connection options ----------------------------------------------+
+  | Connection options: --connection, --host, --port, --protocol, --account,     |
+  | --user, --password, --authenticator, --workload-identity-provider,           |
+  | --private-key-file, --token, --token-file-path, --database, --schema,        |
+  | --role, --warehouse, --temporary-connection, --mfa-passcode, --enable-diag,  |
+  | --diag-log-path, --diag-allowlist-path, --oauth-client-id,                   |
+  | --oauth-client-secret, --oauth-authorization-url, --oauth-token-request-url, |
+  | --oauth-redirect-uri, --oauth-scope, --oauth-disable-pkce,                   |
+  | --oauth-enable-refresh-tokens, --oauth-enable-single-use-refresh-tokens,     |
+  | --client-store-temporary-credential, --secondary-roles,                      |
+  | --server-session-keep-alive                                                  |
+  | Global options: --format, --verbose, --debug, --silent,                      |
+  | --enhanced-exit-codes, --decimal-precision                                   |
+  |                                                                              |
+  | Run `snow --help` for full descriptions, or use `--help-all` on this         |
+  | command.                                                                     |
+  +------------------------------------------------------------------------------+
+  +- Usage notes ----------------------------------------------------------------+
+  | Prints the log of a dbt project execution, identified by its query ID.       |
+  | Without --follow, the execution must have finished, and the command prints   |
+  | the same log as SYSTEM$GET_DBT_LOG.                                          |
+  |                                                                              |
+  | With --follow, the command streams the log of a running execution until it   |
+  | finishes, and prints the log of a finished one. Use --from-offset to start   |
+  | the stream partway into the log, for example to resume a stream that         |
+  | stopped.                                                                     |
+  |                                                                              |
+  | Reading the log requires MONITOR on the dbt project the execution came from. |
+  +------------------------------------------------------------------------------+
+  +- Examples -------------------------------------------------------------------+
+  | Save the log of a finished execution:                                        |
+  | snow dbt logs 01b2c3d4-0000-1111-0000-000123456789 > ./dbt.log               |
+  |                                                                              |
+  | Stream the log of a running execution:                                       |
+  | snow dbt logs 01b2c3d4-0000-1111-0000-000123456789 --follow                  |
+  |                                                                              |
+  | Resume a lost stream from the value its error message printed, appending to  |
+  | a file:                                                                      |
+  | snow dbt logs 01b2c3d4-0000-1111-0000-000123456789 --follow --from-offset    |
+  | MV8xOjE1ODYx >> ./dbt.log                                                    |
+  +------------------------------------------------------------------------------+
+  +- Related topics -------------------------------------------------------------+
+  | • https://docs.snowflake.com/en/developer-guide/snowflake-cli/index          |
+  | • https://docs.snowflake.com/en/developer-guide/snowflake-cli/               |
+  |   command-reference/dbt-commands/overview                                    |
+  | • https://docs.snowflake.com/en/developer-guide/snowflake-cli/               |
+  |   command-reference/dbt-commands/execute/overview                            |
+  +------------------------------------------------------------------------------+
+  
+  
+  '''
+# ---
 # name: test_help_messages[dbt]
   '''
                                                                                   
