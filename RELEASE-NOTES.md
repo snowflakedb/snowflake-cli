@@ -22,6 +22,7 @@
 
 ## Fixes and improvements
 * `snow stage copy --recursive` and `snow git copy` no longer fail at random with `[Errno 2] No such file or directory: '<file>.part'` when several downloads write into the same local directory at once.
+* `snow stage execute` and `snow git execute` run Python files with a temporary Python stored procedure created on the Snowflake side, instead of registering one through a client-side Snowpark session. Executing Python files no longer depends on the Python version or the Snowpark package installed locally, and the procedure uses Python 3.11 on the server. Scripts run with `__name__ == "__main__"`, so code under `if __name__ == "__main__":` now runs. A package listed in `requirements.txt` that is not available in the Snowflake Anaconda channel is now reported as an error of each Python file, respecting `--on-error`, instead of aborting the command before any file runs.
 
 
 # v3.36.0

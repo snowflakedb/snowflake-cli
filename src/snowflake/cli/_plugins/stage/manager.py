@@ -14,13 +14,16 @@
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import glob
+import json
 import logging
 import os
 import re
 import shutil
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
@@ -29,7 +32,6 @@ from enum import Enum
 from os import path
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from textwrap import dedent
 from typing import Dict, Generator, List, Optional, Union
 
 from click import UsageError
@@ -64,13 +66,6 @@ from snowflake.cli.api.utils.cursor import find_first_row
 from snowflake.cli.api.utils.path_utils import path_resolver, resolve_without_follow
 from snowflake.connector import DictCursor, ProgrammingError
 from snowflake.connector.cursor import SnowflakeCursor
-
-try:
-    # Session must be in module globals so @sproc can resolve the type annotation
-    # via typing.get_type_hints() when building the stored procedure signature.
-    from snowflake.snowpark import Session
-except ImportError:
-    pass
 
 log = logging.getLogger(__name__)
 
@@ -217,6 +212,36 @@ EXECUTE_SUPPORTED_FILES_FORMATS = (
     ".sql",
     ".py",
 )  # tuple to preserve order but it's a set
+
+# Python files are executed server-side by a temporary stored procedure with
+# owner's rights (`CREATE TEMPORARY PROCEDURE <name> ...; CALL <name>(...)`), so
+# no client-side Snowpark session is needed and the local Python version does
+# not matter. The handler is inlined, so nothing is uploaded to a stage.
+PYTHON_EXECUTION_RUNTIME_VERSION = "3.11"
+PYTHON_EXECUTION_BASE_PACKAGES = ("snowflake-snowpark-python", "snowflake.core")
+# A random suffix is appended to the name, so concurrent executions never collide.
+PYTHON_EXECUTION_PROCEDURE_NAME_PREFIX = "snowflake_cli_execute_python_file"
+# Variables are passed base64-encoded: a JSON payload inside a single-quoted SQL
+# literal would be corrupted by Snowflake's backslash escape handling.
+PYTHON_EXECUTION_HANDLER = """\
+import base64
+import json
+import os
+
+from snowflake.snowpark.files import SnowflakeFile
+
+
+def run(session, file_path, variables):
+    with SnowflakeFile.open(file_path, require_scoped_url=False) as f:
+        file_content = f.read()
+    os.environ.update(json.loads(base64.b64decode(variables)))
+    # `os` and `json` are pre-defined for the script: the previous implementation
+    # ran the script in the same namespace as these names, so scripts that read
+    # `-D` variables via `os.environ` without importing `os` kept working.
+    script_globals = {"__name__": "__main__", "os": os, "json": json}
+    exec(compile(file_content, file_path, "exec"), script_globals)
+    return "OK"
+"""
 
 # Replace magic numbers with constants
 OMIT_FIRST = slice(1, None)
@@ -406,10 +431,6 @@ class UserStagePathParts(StagePathParts):
 
 
 class StageManager(SqlExecutionMixin):
-    def __init__(self):
-        super().__init__()
-        self._python_exe_procedure = None
-
     def build_path(self, stage_path: Union[str, StagePath]) -> StagePath:
         if isinstance(stage_path, StagePath):
             return stage_path
@@ -1006,11 +1027,10 @@ class StageManager(SqlExecutionMixin):
 
         results = []
 
+        python_packages: List[str] = []
         if any(file.endswith(".py") for file in sorted_file_path_list):
             with metrics.span("cmd.stage.execute.provision"):
-                self._python_exe_procedure = (
-                    self._bootstrap_snowpark_execution_environment(stage_path)
-                )
+                python_packages = self._python_execution_packages(stage_path)
 
         with metrics.span("cmd.stage.execute.process"):
             for file_path in sorted_file_path_list:
@@ -1028,6 +1048,7 @@ class StageManager(SqlExecutionMixin):
                         file_stage_path=file_stage_path,
                         on_error=on_error,
                         variables=python_variables,
+                        packages=python_packages,
                         original_file=original_path,
                     )
                 else:
@@ -1225,65 +1246,75 @@ class StageManager(SqlExecutionMixin):
 
         return [req.package_name for req in requirements]
 
-    def _bootstrap_snowpark_execution_environment(self, stage_path: StagePath):
-        """Prepares Snowpark session for executing Python code remotely."""
-        try:
-            from snowflake.snowpark.functions import sproc
-        except ImportError:
-            raise CliError(
-                "Executing Python files requires the snowflake-snowpark-python package. "
-                "Please install it and try again."
-            )
-
-        self.snowpark_session.add_packages("snowflake-snowpark-python")
-        self.snowpark_session.add_packages("snowflake.core")
+    def _python_execution_packages(self, stage_path: StagePath) -> List[str]:
+        """Packages the server-side Python procedure needs: the base ones plus
+        everything listed in the closest requirements.txt on the stage."""
         requirements = self._check_for_requirements_file(stage_path)
-        self.snowpark_session.add_packages(*requirements)
+        # dict.fromkeys drops duplicates while keeping the order
+        return list(dict.fromkeys([*PYTHON_EXECUTION_BASE_PACKAGES, *requirements]))
 
-        @sproc(is_permanent=False, session=self.snowpark_session)
-        def _python_execution_procedure(
-            _: Session, file_path: str, variables: Dict | None = None
-        ) -> None:
-            """Snowpark session-scoped stored procedure to execute content of provided Python file."""
-            import json
+    @staticmethod
+    def _new_python_procedure_name() -> str:
+        return f"{PYTHON_EXECUTION_PROCEDURE_NAME_PREFIX}_{uuid.uuid4().hex[:16]}"
 
-            from snowflake.snowpark.files import SnowflakeFile
-
-            with SnowflakeFile.open(file_path, require_scoped_url=False) as f:
-                file_content: str = f.read()  # type: ignore
-
-            wrapper = dedent(
-                f"""\
-                import os
-                os.environ.update({json.dumps(variables)})
-                """
-            )
-
-            exec(wrapper + file_content)
-
-        return _python_execution_procedure
+    @staticmethod
+    def _build_python_execution_query(
+        file_stage_path: str,
+        variables: Dict,
+        packages: List[str],
+        procedure_name: str,
+    ) -> str:
+        """
+        Builds `CREATE TEMPORARY PROCEDURE ...; CALL ...` (a temporary Python stored
+        procedure with owner's rights) that reads the file from the stage and
+        executes it on the Snowflake side. The handler is inlined, so no stage or
+        upload is needed.
+        """
+        packages_sql = ", ".join(to_string_literal(p) for p in packages)
+        encoded_variables = base64.b64encode(
+            json.dumps(variables).encode("utf-8")
+        ).decode("ascii")
+        return (
+            f"CREATE TEMPORARY PROCEDURE {procedure_name}"
+            "(file_path VARCHAR, variables VARCHAR)\n"
+            "RETURNS VARCHAR\n"
+            "LANGUAGE PYTHON\n"
+            f"RUNTIME_VERSION = {to_string_literal(PYTHON_EXECUTION_RUNTIME_VERSION)}\n"
+            f"PACKAGES = ({packages_sql})\n"
+            "HANDLER = 'run'\n"
+            "EXECUTE AS OWNER\n"
+            "AS $$\n"
+            f"{PYTHON_EXECUTION_HANDLER}"
+            "$$;\n"
+            f"CALL {procedure_name}("
+            f"{to_string_literal(StageManager.get_standard_stage_prefix(file_stage_path))}, "
+            f"{to_string_literal(encoded_variables)})"
+        )
 
     def _execute_python(
         self,
         file_stage_path: str,
         on_error: OnErrorType,
         variables: Dict,
+        packages: List[str],
         original_file: str,
     ):
         """
-        Executes Python file from stage using a Snowpark temporary procedure.
-        Currently, there's no option to pass input to the execution.
+        Executes Python file from stage using a temporary Python stored procedure
+        running on the Snowflake side. Currently, there's no option to pass input
+        to the execution.
         """
-        from snowflake.snowpark.exceptions import SnowparkSQLException
-
         try:
             log.info("Executing Python file: %s", file_stage_path)
-            self._python_exe_procedure(
-                self.get_standard_stage_prefix(file_stage_path),
-                variables,
-                session=self.snowpark_session,
-            )  # type: ignore
+            self.execute_query(
+                self._build_python_execution_query(
+                    file_stage_path=file_stage_path,
+                    variables=variables,
+                    packages=packages,
+                    procedure_name=self._new_python_procedure_name(),
+                )
+            )
             return StageManager._success_result(file=original_file)
-        except SnowparkSQLException as e:
+        except ProgrammingError as e:
             StageManager._handle_execution_exception(on_error=on_error, exception=e)
-            return StageManager._error_result(file=original_file, msg=e.message)
+            return StageManager._error_result(file=original_file, msg=e.msg)

@@ -662,13 +662,16 @@ def deploy(
     """
     Deploys local project changes to Snowflake by creating, altering, or dropping objects to match your definition files.
     """
+    metrics = get_cli_context().metrics
     with command_artifacts(save_output):
-
-        context = _resolve_context_with_required_manifest(
-            from_location, identifier, target
-        )
-        project_id = context.project_identifier
-        env_vars = resolve_declared_env_vars(context.declared_variable_names, env_file)
+        with metrics.span("cmd.dcm.deploy.resolve"):
+            context = _resolve_context_with_required_manifest(
+                from_location, identifier, target
+            )
+            project_id = context.project_identifier
+            env_vars = resolve_declared_env_vars(
+                context.declared_variable_names, env_file
+            )
 
         deploy_phases = [RENDER, COMPILE, PLAN, DEPLOY]
         if context.run_post_hooks:
@@ -682,29 +685,37 @@ def deploy(
 
             manager = DCMProjectManager()
             if deployment is None:
-                effective_stage = _upload_step(
-                    progress, manager, project_id, from_location, assets=context.assets
-                )
+                with metrics.span("cmd.dcm.deploy.upload"):
+                    effective_stage = _upload_step(
+                        progress,
+                        manager,
+                        project_id,
+                        from_location,
+                        assets=context.assets,
+                    )
             else:
                 effective_stage = None
 
-            sfqid = manager.deploy_async(
-                project_identifier=project_id,
-                configuration=context.configuration,
-                from_stage=effective_stage,
-                variables=variables,
-                alias=alias,
-                skip_plan=skip_plan,
-                env_vars=env_vars,
-                deployment_name=deployment,
-            )
-            result = _run_server_poll(manager, progress, server_steps, sfqid)
+            with metrics.span("cmd.dcm.deploy.process"):
+                sfqid = manager.deploy_async(
+                    project_identifier=project_id,
+                    configuration=context.configuration,
+                    from_stage=effective_stage,
+                    variables=variables,
+                    alias=alias,
+                    skip_plan=skip_plan,
+                    env_vars=env_vars,
+                    deployment_name=deployment,
+                )
+            with metrics.span("cmd.dcm.deploy.wait"):
+                result = _run_server_poll(manager, progress, server_steps, sfqid)
 
-        reporter = PlanReporter(
-            save_output=save_output,
-            command_name="deploy",
-        )
-        return reporter.process(result)
+        with metrics.span("cmd.dcm.deploy.fetch"):
+            reporter = PlanReporter(
+                save_output=save_output,
+                command_name="deploy",
+            )
+            return reporter.process(result)
 
 
 _PURGE_CONFIRM_COMMAND = "PURGE"
@@ -994,12 +1005,16 @@ def plan(
     """
     Shows what objects would be created, altered, or dropped by the `deploy` command, without applying any changes.
     """
+    metrics = get_cli_context().metrics
     with command_artifacts(save_output):
-        context = _resolve_context_with_required_manifest(
-            from_location, identifier, target
-        )
-        project_id = context.project_identifier
-        env_vars = resolve_declared_env_vars(context.declared_variable_names, env_file)
+        with metrics.span("cmd.dcm.plan.resolve"):
+            context = _resolve_context_with_required_manifest(
+                from_location, identifier, target
+            )
+            project_id = context.project_identifier
+            env_vars = resolve_declared_env_vars(
+                context.declared_variable_names, env_file
+            )
 
         server_steps = [RENDER, COMPILE, PLAN]
         client_steps = [] if deployment else [UPLOAD]
@@ -1007,32 +1022,40 @@ def plan(
         with progress_session(progress):
             manager = DCMProjectManager()
             if deployment is None:
-                effective_stage = _upload_step(
-                    progress, manager, project_id, from_location, assets=context.assets
-                )
+                with metrics.span("cmd.dcm.plan.upload"):
+                    effective_stage = _upload_step(
+                        progress,
+                        manager,
+                        project_id,
+                        from_location,
+                        assets=context.assets,
+                    )
             else:
                 effective_stage = None
 
             with output_stage(
                 project_id, command_name="plan", save_output=save_output
             ) as output_path:
-                sfqid = manager.plan_async(
-                    project_identifier=project_id,
-                    configuration=context.configuration,
-                    from_stage=effective_stage,
-                    variables=variables,
-                    delta=delta,
-                    output_path=output_path,
-                    env_vars=env_vars,
-                    deployment_name=deployment,
-                )
-                result = _run_server_poll(manager, progress, server_steps, sfqid)
+                with metrics.span("cmd.dcm.plan.process"):
+                    sfqid = manager.plan_async(
+                        project_identifier=project_id,
+                        configuration=context.configuration,
+                        from_stage=effective_stage,
+                        variables=variables,
+                        delta=delta,
+                        output_path=output_path,
+                        env_vars=env_vars,
+                        deployment_name=deployment,
+                    )
+                with metrics.span("cmd.dcm.plan.wait"):
+                    result = _run_server_poll(manager, progress, server_steps, sfqid)
 
-        reporter = PlanReporter(
-            save_output=save_output,
-            command_name="plan",
-        )
-        return reporter.process(result)
+        with metrics.span("cmd.dcm.plan.fetch"):
+            reporter = PlanReporter(
+                save_output=save_output,
+                command_name="plan",
+            )
+            return reporter.process(result)
 
 
 @app.command(requires_connection=True, hidden=True)

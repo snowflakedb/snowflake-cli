@@ -29,7 +29,6 @@ from snowflake.cli._plugins.object.command_aliases import (
 )
 from snowflake.cli._plugins.object.manager import ObjectManager
 from snowflake.cli.api.commands.command_docs import (
-    PYTHON_EXECUTE_VERSION_SUPPORT,
     CommandDocs,
     Example,
     bullet,
@@ -562,7 +561,6 @@ def copy(
     docs=CommandDocs(
         related=_GIT_EXECUTE_RELATED,
         usage_notes=(
-            PYTHON_EXECUTE_VERSION_SUPPORT,
             plain_text(
                 "You can use glob-like patterns to filter the files, such as ",
                 code("@my_repo/branches/main/*.sql"),

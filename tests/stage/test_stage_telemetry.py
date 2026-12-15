@@ -434,11 +434,9 @@ def test_stage_execute_sql_only_emits_resolve_validate_process(
 
 
 @mock.patch(f"{STAGE_MANAGER}.execute_query")
-@mock.patch(f"{STAGE_MANAGER}._bootstrap_snowpark_execution_environment")
-@mock.patch(f"{STAGE_MANAGER}.snowpark_session")
+@mock.patch(f"{STAGE_MANAGER}._check_for_requirements_file", return_value=[])
 def test_stage_execute_with_python_adds_provision(
-    mock_snowpark_session,
-    mock_bootstrap,
+    mock_requirements,
     mock_execute,
     mock_connect,
     mock_cursor,
@@ -449,9 +447,9 @@ def test_stage_execute_with_python_adds_provision(
             rows=[{"name": "exe/s1.sql"}, {"name": "exe/p1.py"}],
             columns=["name"],
         ),
-        mock_cursor(rows=[{"1": 1}], columns=["1"]),
+        mock_cursor(rows=[{"1": 1}], columns=["1"]),  # p1.py
+        mock_cursor(rows=[{"1": 1}], columns=["1"]),  # s1.sql
     ]
-    mock_bootstrap.return_value.return_value = "ok"
 
     result = runner.invoke(["stage", "execute", "@exe"])
     assert result.exit_code == 0, result.output
@@ -500,11 +498,9 @@ def test_git_execute_sql_only_adds_temp_stage_under_resolve(
 
 
 @mock.patch(f"{STAGE_MANAGER}.execute_query")
-@mock.patch(f"{STAGE_MANAGER}._bootstrap_snowpark_execution_environment")
-@mock.patch(f"{STAGE_MANAGER}.snowpark_session")
+@mock.patch(f"{STAGE_MANAGER}._check_for_requirements_file", return_value=[])
 def test_git_execute_with_python_emits_full_tree(
-    mock_snowpark_session,
-    mock_bootstrap,
+    mock_requirements,
     mock_execute,
     mock_connect,
     mock_cursor,
@@ -514,9 +510,9 @@ def test_git_execute_with_python_emits_full_tree(
         mock_cursor(rows=[("created",)], columns=["status"]),
         mock_cursor(rows=[("copied",)], columns=["status"]),
         mock_cursor(rows=[{"name": "/s1.sql"}, {"name": "/p1.py"}], columns=["name"]),
-        mock_cursor(rows=[{"1": 1}], columns=["1"]),
+        mock_cursor(rows=[{"1": 1}], columns=["1"]),  # p1.py
+        mock_cursor(rows=[{"1": 1}], columns=["1"]),  # s1.sql
     ]
-    mock_bootstrap.return_value.return_value = "ok"
 
     result = runner.invoke(["git", "execute", "@my_repo/branches/main/"])
     assert result.exit_code == 0, result.output
@@ -650,14 +646,14 @@ def test_stage_execute_invalid_variable_fails_in_validate(
 
 
 @mock.patch(f"{STAGE_MANAGER}.execute_query")
-@mock.patch(f"{STAGE_MANAGER}._bootstrap_snowpark_execution_environment")
+@mock.patch(f"{STAGE_MANAGER}._check_for_requirements_file")
 def test_stage_execute_provision_failure_recorded_on_provision(
-    mock_bootstrap, mock_execute, mock_connect, mock_cursor, runner
+    mock_requirements, mock_execute, mock_connect, mock_cursor, runner
 ):
     mock_execute.return_value = mock_cursor(
         rows=[{"name": "exe/p1.py"}], columns=["name"]
     )
-    mock_bootstrap.side_effect = _privileges_error()
+    mock_requirements.side_effect = _privileges_error()
 
     result = runner.invoke(["stage", "execute", "@exe"])
     assert result.exit_code != 0, result.output
@@ -706,25 +702,21 @@ def test_stage_execute_sql_failure_break_recorded_on_process(
 
 
 @mock.patch(f"{STAGE_MANAGER}.execute_query")
-@mock.patch(f"{STAGE_MANAGER}._bootstrap_snowpark_execution_environment")
-@mock.patch(f"{STAGE_MANAGER}.snowpark_session")
+@mock.patch(f"{STAGE_MANAGER}._check_for_requirements_file", return_value=[])
 def test_stage_execute_python_failure_break_recorded_on_process(
-    mock_snowpark_session,
-    mock_bootstrap,
+    mock_requirements,
     mock_execute,
     mock_connect,
     mock_cursor,
     runner,
 ):
-    from snowflake.snowpark.exceptions import SnowparkSQLException
+    mock_execute.side_effect = [
+        mock_cursor(rows=[{"name": "exe/p1.py"}], columns=["name"]),
+        _privileges_error("boom", errno=2003),
+    ]
 
-    mock_execute.return_value = mock_cursor(
-        rows=[{"name": "exe/p1.py"}], columns=["name"]
-    )
-    mock_bootstrap.return_value.side_effect = SnowparkSQLException("boom")
-
-    with pytest.raises(SnowparkSQLException):
-        runner.invoke(["stage", "execute", "@exe", "--on-error", "break"])
+    result = runner.invoke(["stage", "execute", "@exe", "--on-error", "break"])
+    assert result.exit_code != 0, result.output
 
     spans = CompletedSpans.from_error(mock_connect.mocked_ctx).prefix(EXECUTE_PREFIX)
     spans.assert_exactly(
@@ -740,30 +732,26 @@ def test_stage_execute_python_failure_break_recorded_on_process(
         "cmd.stage.execute.validate",
         "cmd.stage.execute.provision",
     )
-    spans.assert_error("cmd.stage.execute.process", "SnowparkSQLException")
+    spans.assert_error("cmd.stage.execute.process", "ProgrammingError", code=2003)
 
 
 @mock.patch(f"{STAGE_MANAGER}.execute_query")
-@mock.patch(f"{STAGE_MANAGER}._bootstrap_snowpark_execution_environment")
-@mock.patch(f"{STAGE_MANAGER}.snowpark_session")
+@mock.patch(f"{STAGE_MANAGER}._check_for_requirements_file", return_value=[])
 def test_stage_execute_continue_on_error_completes_process_cleanly(
-    mock_snowpark_session,
-    mock_bootstrap,
+    mock_requirements,
     mock_execute,
     mock_connect,
     mock_cursor,
     runner,
 ):
-    from snowflake.snowpark.exceptions import SnowparkSQLException
-
     mock_execute.side_effect = [
         mock_cursor(
             rows=[{"name": "exe/s1.sql"}, {"name": "exe/p1.py"}],
             columns=["name"],
         ),
-        _privileges_error("SQL error", errno=2003),
+        _privileges_error("Python error", errno=2003),  # p1.py
+        _privileges_error("SQL error", errno=2003),  # s1.sql
     ]
-    mock_bootstrap.return_value.side_effect = SnowparkSQLException("Python error")
 
     result = runner.invoke(["stage", "execute", "@exe", "--on-error", "continue"])
     assert result.exit_code == 0, result.output
@@ -888,7 +876,7 @@ def test_execute_canary_not_in_events(mock_connect, mock_cursor, runner, failure
                 ),
             ),
             mock.patch(
-                f"{STAGE_MANAGER}._bootstrap_snowpark_execution_environment",
+                f"{STAGE_MANAGER}._check_for_requirements_file",
                 side_effect=CliError(f"Missing snowpark for {CANARY}"),
             ),
         ):
@@ -929,14 +917,13 @@ def test_execute_canary_not_in_events(mock_connect, mock_cursor, runner, failure
                         columns=["name"],
                     ),
                     mock_cursor(rows=[{"1": 1}], columns=["1"]),
+                    mock_cursor(rows=[{"1": 1}], columns=["1"]),
                 ],
             ),
             mock.patch(
-                f"{STAGE_MANAGER}._bootstrap_snowpark_execution_environment"
-            ) as mock_bootstrap,
-            mock.patch(f"{STAGE_MANAGER}.snowpark_session"),
+                f"{STAGE_MANAGER}._check_for_requirements_file", return_value=[]
+            ),
         ):
-            mock_bootstrap.return_value.return_value = "ok"
             result = runner.invoke(
                 ["stage", "execute", f"@{CANARY}", "-D", f"k='{CANARY}'"]
             )

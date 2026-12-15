@@ -1053,6 +1053,42 @@ def test_execute_with_variables(mock_execute, mock_cursor, runner):
     ]
 
 
+@mock.patch(f"{STAGE_MANAGER}._new_python_procedure_name", return_value="proc_name")
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+@mock.patch(f"{STAGE_MANAGER}._check_for_requirements_file", return_value=["aaa"])
+@mock.patch(f"{STAGE_MANAGER}._conn", new=mock.MagicMock(database="FOO", schema="BAR"))
+@mock.patch(f"snowflake.cli._plugins.stage.manager.time.time", lambda: 123)
+def test_execute_python_file_runs_on_snowflake_side(
+    mock_requirements, mock_execute, mock_procedure_name, mock_cursor, runner
+):
+    mock_execute.return_value = mock_cursor(
+        [{"name": "/s1.sql"}, {"name": "/p1.py"}], []
+    )
+
+    result = runner.invoke(
+        ["git", "execute", "@repo/branches/main/", "-D", "key1='string value'"]
+    )
+
+    assert result.exit_code == 0, result.output
+    _, __, ls_call, *execute_calls = mock_execute.mock_calls
+    stage = "FOO.BAR.snowflake_cli_tmp_stage_123"
+    assert ls_call == mock.call(f"ls @{stage}", cursor_class=DictCursor)
+    assert execute_calls == [
+        mock.call(
+            StageManager._build_python_execution_query(  # noqa: SLF001
+                f"@{stage}/p1.py",
+                {"key1": "string value"},
+                ["snowflake-snowpark-python", "snowflake.core", "aaa"],
+                "proc_name",
+            )
+        ),
+        mock.call(
+            f"execute immediate from @{stage}/s1.sql using (key1=>'string value')"
+        ),
+    ]
+    assert "FAILURE" not in result.output
+
+
 @mock.patch(f"{STAGE_MANAGER}.execute_query")
 @mock.patch(f"{STAGE_MANAGER}._conn", new=mock.MagicMock(database="FOO", schema="BAR"))
 @mock.patch(f"snowflake.cli._plugins.stage.manager.time.time", lambda: 123)

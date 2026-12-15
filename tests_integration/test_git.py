@@ -18,7 +18,6 @@ from snowflake.connector.errors import ProgrammingError
 from pathlib import Path
 import tempfile
 
-from tests_common import skip_snowpark_on_newest_python
 from tests_integration.test_utils import contains_row_with
 
 FILE_IN_REPO = "README.md"
@@ -290,7 +289,6 @@ def test_execute(runner, test_database, sf_git_this_repository, snapshot):
 
 
 @pytest.mark.integration
-@skip_snowpark_on_newest_python
 def test_execute_python(runner, test_database, sf_git_this_repository, snapshot):
     result = runner.invoke_with_connection_json(
         [
@@ -305,7 +303,6 @@ def test_execute_python(runner, test_database, sf_git_this_repository, snapshot)
 
 
 @pytest.mark.integration
-@skip_snowpark_on_newest_python
 def test_git_execute_python_without_requirements(
     snowflake_session,
     runner,

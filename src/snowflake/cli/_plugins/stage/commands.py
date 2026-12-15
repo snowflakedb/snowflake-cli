@@ -36,7 +36,6 @@ from snowflake.cli._plugins.stage.manager import (
 from snowflake.cli._plugins.stage.utils import print_diff_to_console
 from snowflake.cli.api.cli_global_context import get_cli_context
 from snowflake.cli.api.commands.command_docs import (
-    PYTHON_EXECUTE_VERSION_SUPPORT,
     CommandDocs,
     Example,
     bullet,
@@ -453,7 +452,6 @@ def stage_diff(
     docs=CommandDocs(
         related=_STAGE_RELATED,
         usage_notes=(
-            PYTHON_EXECUTE_VERSION_SUPPORT,
             plain_text(
                 "The command searches for files with a ",
                 code(".sql"),
