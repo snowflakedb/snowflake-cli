@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from enum import Enum
 from pathlib import Path
 from textwrap import dedent
 from typing import Optional
@@ -1019,3 +1020,204 @@ def test_docs_generated_for_each_command(
     _check(get_click_context().command, pages_path)
 
     assert len(errors) == 0, "\n".join(errors)
+
+
+@pytest.mark.parametrize("page", ["copy", "deploy"])
+def test_dbt_pages_have_no_live_version_banner(runner, temporary_directory, page):
+    runner.invoke(["--docs"])
+
+    generated = (
+        Path(temporary_directory) / "gen_docs" / "pages" / "dbt" / f"{page}.mdx"
+    ).read_text()
+    assert "DbtLiveVersionRequired" not in generated
+    assert "dbt-live-version-required" not in generated
+
+
+def test_dcm_env_file_option_help_matches_docs_text():
+    from snowflake.cli._plugins.dcm.commands import env_file_option
+
+    help_text = env_file_option().help
+
+    assert mdx_escape(help_text) == (
+        "Path to a `KEY=VALUE` file that supplies values for the environment "
+        "variables and secrets declared in the project manifest. For a name "
+        "that's also set in the shell environment, the shell value takes "
+        "precedence. For more information, see [Supply values]"
+        "(/user-guide/dcm-projects/dcm-projects-supported-entities"
+        "#label-dcm-projects-env-vars-supply-values)."
+    )
+
+
+@pytest.mark.parametrize("page", ["deploy", "plan"])
+def test_dcm_pages_with_env_file_link_to_supply_values_section(
+    runner, temporary_directory, page
+):
+    runner.invoke(["--docs"])
+
+    generated = (
+        Path(temporary_directory) / "gen_docs" / "pages" / "dcm" / f"{page}.mdx"
+    ).read_text()
+    assert (
+        "(/user-guide/dcm-projects/dcm-projects-supported-entities"
+        "#label-dcm-projects-env-vars-supply-values)" in generated
+    )
+
+
+def test_connection_add_page_matches_docs_content(runner, temporary_directory):
+    runner.invoke(["--docs"])
+
+    generated = (
+        Path(temporary_directory) / "gen_docs" / "pages" / "connection" / "add.mdx"
+    ).read_text()
+    for expected in (
+        "[account identifier](/user-guide/admin-account-identifier), for example "
+        "`myorganization-myaccount`.",
+        "the connector builds it from the account identifier, for example "
+        "`myorganization-myaccount.snowflakecomputing.com`.",
+        "[Python Connector API]"
+        "(/developer-guide/python-connector/python-connector-api#connect).",
+        "snow connection add --connection-name my_conn \\\n"
+        "    --account myorganization-myaccount \\\n",
+        "[connections.my_conn]",
+    ):
+        assert expected in generated
+
+
+@pytest.mark.parametrize("flag", ["--git-commit", "--git-branch", "--git-url"])
+def test_dbt_deploy_page_describes_git_metadata_stage_condition(
+    runner, temporary_directory, flag
+):
+    runner.invoke(["--docs"])
+
+    generated = (
+        Path(temporary_directory) / "gen_docs" / "pages" / "dbt" / "deploy.mdx"
+    ).read_text()
+    option_start = generated.index(f"{flag} ", generated.index("## Options"))
+    description = generated[option_start:].split("</dd>", 1)[0]
+    assert (
+        "when deploying from a stage that isn't a Git repository stage "
+        "(for example, the SnowCLI temporary stage)." in description
+    )
+    assert "plain stage" not in description
+
+
+@pytest.mark.parametrize(
+    ("page", "expected_target", "stale_target"),
+    [
+        (
+            Path("object") / "create.mdx",
+            "(/sql-reference/sql-all)",
+            "/sql-reference/sql-commands-all",
+        ),
+        (
+            Path("upgrade.mdx"),
+            "(/developer-guide/snowflake-cli/installation)",
+            "/developer-guide/snowflake-cli/installation/installation",
+        ),
+    ],
+)
+def test_generated_pages_link_to_existing_docs_pages(
+    runner, temporary_directory, page, expected_target, stale_target
+):
+    runner.invoke(["--docs"])
+
+    generated = (Path(temporary_directory) / "gen_docs" / "pages" / page).read_text()
+    assert expected_target in generated
+    assert stale_target not in generated
+
+
+class _Color(str, Enum):
+    RED = "red"
+    BLUE = "blue"
+
+
+def _option_description(page: str, flag: str) -> str:
+    start = page.index(flag, page.index("## Options"))
+    end = page.index("</dd>", start)
+    return page[start:end]
+
+
+def test_enum_default_is_rendered_by_value():
+    app = typer.Typer(add_completion=False)
+
+    @app.command("demo")
+    def demo(color: _Color = typer.Option(_Color.RED, "--color", help="Pick one.")):
+        """Demo command."""
+
+    page = _command_page_markdown(get_command(app), ["plugin", "demo"])
+    description = _option_description(page, "--color")
+    assert "Default: red." in description
+    assert "_Color" not in description
+
+
+def test_callable_default_is_not_rendered():
+    app = typer.Typer(add_completion=False)
+
+    def _dynamic_default() -> str:
+        return "computed"
+
+    @app.command("demo")
+    def demo(
+        source: Optional[str] = typer.Option(
+            _dynamic_default, "--source", help="Where to read from."
+        )
+    ):
+        """Demo command."""
+
+    page = _command_page_markdown(get_command(app), ["plugin", "demo"])
+    description = _option_description(page, "--source")
+    assert "Where to read from." in description
+    assert "Default:" not in description
+    assert "function" not in description
+
+
+def test_plain_defaults_are_still_rendered():
+    app = typer.Typer(add_completion=False)
+
+    @app.command("demo")
+    def demo(
+        verbose: bool = typer.Option(False, "--verbose", help="Be chatty."),
+        count: int = typer.Option(3, "--count", help="How many."),
+    ):
+        """Demo command."""
+
+    page = _command_page_markdown(get_command(app), ["plugin", "demo"])
+    assert "Default: False." in _option_description(page, "--verbose")
+    assert "Default: 3." in _option_description(page, "--count")
+
+
+def test_feedback_page_matches_docs_style(runner, temporary_directory):
+    runner.invoke(["--docs"])
+
+    generated = (
+        Path(temporary_directory) / "gen_docs" / "pages" / "feedback.mdx"
+    ).read_text()
+    assert "- [](/developer-guide/snowflake-cli/index)" in generated
+    assert (
+        "- [Snowflake CLI command reference]"
+        "(/developer-guide/snowflake-cli/command-reference/overview)"
+    ) in generated
+    assert "pass `--yes` to acknowledge the storage warning." in generated
+    assert "Pass `--last-error` to attach the id and type" in generated
+    assert "—" not in generated
+
+
+def test_check_snowsql_env_vars_page_documents_name_handling(
+    runner, temporary_directory
+):
+    runner.invoke(["--docs"])
+
+    generated = (
+        Path(temporary_directory)
+        / "gen_docs"
+        / "pages"
+        / "helpers"
+        / "check-snowsql-env-vars.mdx"
+    ).read_text()
+    assert "This command only prints suggested %sf-cli% mappings." in generated
+    assert "- `EXIT_ON_ERROR` isn't printed" in generated
+    assert "- `SNOWSQL_REGION` is suggested as `SNOWFLAKE_ACCOUNT`" in generated
+    assert (
+        "[Manually migrate your environment variables]"
+        "(/user-guide/snowsql-migrate#label-snowsql-migration-env-var-mappings)"
+    ) in generated

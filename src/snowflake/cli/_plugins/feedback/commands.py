@@ -32,6 +32,7 @@ from snowflake.cli.api.cli_global_context import get_cli_context
 from snowflake.cli.api.commands.command_docs import (
     CommandDocs,
     Example,
+    code,
     link,
     plain_text,
 )
@@ -77,6 +78,11 @@ def _emit(outcome: FeedbackOutcome) -> CommandResult:
     requires_connection=True,
     docs=CommandDocs(
         related=(
+            link("/developer-guide/snowflake-cli/index"),
+            link(
+                "/developer-guide/snowflake-cli/command-reference/overview",
+                "Snowflake CLI command reference",
+            ),
             link(
                 ISSUES_URL,
                 "Snowflake CLI GitHub issues",
@@ -96,12 +102,15 @@ def _emit(outcome: FeedbackOutcome) -> CommandResult:
                 "contains customer data."
             ),
             plain_text(
-                "When stdin is not a terminal, pass --yes to acknowledge the "
-                "storage warning."
+                "When stdin is not a terminal, pass ",
+                code("--yes"),
+                " to acknowledge the storage warning.",
             ),
             plain_text(
-                "Pass --last-error to attach the id and type of the last CLI "
-                "error. The error text is not sent."
+                "Pass ",
+                code("--last-error"),
+                " to attach the id and type of the last CLI error. The error "
+                "text is not sent.",
             ),
         ),
         examples=(
@@ -112,7 +121,7 @@ def _emit(outcome: FeedbackOutcome) -> CommandResult:
             Example(
                 description=plain_text(
                     "Send a rating and a note. Agents should name the command, "
-                    "what they expected, and what happened — not a copy of "
+                    "what they expected, and what happened. Don't paste "
                     "customer SQL."
                 ),
                 command=(

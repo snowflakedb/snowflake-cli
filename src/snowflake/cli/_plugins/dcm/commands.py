@@ -182,13 +182,20 @@ variables_flag = OverrideableOption(
     show_default=False,
 )
 
+_ENV_VARS_SUPPLY_VALUES_HREF = (
+    "/user-guide/dcm-projects/dcm-projects-supported-entities"
+    "#label-dcm-projects-env-vars-supply-values"
+)
+
+
 env_file_option = OverrideableOption(
     None,
     "--env-file",
     "-e",
-    help="Path to a KEY=VALUE file to load as environment variables. "
-    "Shell variables take precedence — file values are only used for "
-    "names not already set in the shell.",
+    help="Path to a `KEY=VALUE` file that supplies values for the environment "
+    "variables and secrets declared in the project manifest. For a name that's "
+    "also set in the shell environment, the shell value takes precedence. For "
+    f"more information, see [Supply values]({_ENV_VARS_SUPPLY_VALUES_HREF}).",
     show_default=False,
     click_type=LocalFileType(),
     hidden=not FeatureFlag.ENABLE_DCM_PROJECT_ENV_VARS.is_enabled(),
@@ -265,10 +272,8 @@ _DCM_RELATED = (
 )
 
 
-def _dcm_related(href: str | None = None):
-    if href is None:
-        return _DCM_RELATED
-    return (*_DCM_RELATED, RelatedLink(href=href))
+def _dcm_related(*hrefs: str):
+    return (*_DCM_RELATED, *(RelatedLink(href=href) for href in hrefs))
 
 
 _ACCOUNT_GUIDANCE = "The current session account is required to match the manifest target's account_identifier."
@@ -523,7 +528,8 @@ def _run_server_poll(
     requires_connection=True,
     docs=CommandDocs(
         related=_dcm_related(
-            "/user-guide/dcm-projects/dcm-projects-use" "#label-dcm-projects-deploy"
+            "/user-guide/dcm-projects/dcm-projects-use" "#label-dcm-projects-deploy",
+            _ENV_VARS_SUPPLY_VALUES_HREF,
         ),
         usage_notes=(
             plain_text(
@@ -885,7 +891,8 @@ def purge(
     requires_connection=True,
     docs=CommandDocs(
         related=_dcm_related(
-            "/user-guide/dcm-projects/dcm-projects-use#label-dcm-projects-plan"
+            "/user-guide/dcm-projects/dcm-projects-use#label-dcm-projects-plan",
+            _ENV_VARS_SUPPLY_VALUES_HREF,
         ),
         usage_notes=(
             plain_text(
@@ -1535,7 +1542,8 @@ def drop_deployment(
     docs=CommandDocs(
         related=_dcm_related(
             "/user-guide/dcm-projects/dcm-projects-pipelines"
-            "#label-dcm-projects-pipelines-preview"
+            "#label-dcm-projects-pipelines-preview",
+            _ENV_VARS_SUPPLY_VALUES_HREF,
         ),
         usage_notes=(
             plain_text(
@@ -1740,7 +1748,8 @@ def _process_test_outcomes(
     docs=CommandDocs(
         related=_dcm_related(
             "/user-guide/dcm-projects/dcm-projects-pipelines"
-            "#label-dcm-projects-pipelines-test"
+            "#label-dcm-projects-pipelines-test",
+            _ENV_VARS_SUPPLY_VALUES_HREF,
         ),
         usage_notes=(
             plain_text(

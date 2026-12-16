@@ -55,7 +55,7 @@ app = SnowTyperFactory()
                 "Snowflake CLI command reference",
             ),
             link(
-                "/developer-guide/snowflake-cli/installation/installation",
+                "/developer-guide/snowflake-cli/installation",
                 "Installing Snowflake CLI",
             ),
         ),

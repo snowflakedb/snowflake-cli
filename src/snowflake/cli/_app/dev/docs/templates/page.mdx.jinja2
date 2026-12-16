@@ -62,7 +62,7 @@ snow {% for part in path %}{{ part }}{{ " " if not loop.last }}{% endfor %}
 
 *{{ "Required" if param.required else "Optional" }}*
 
-{% set help_text = param.help | collapse_whitespace %}{% if help_text %}{{ help_text | mdx_escape }}{% if not help_text.endswith('.') %}.{% endif %}{% if param.default %} Default: {{ param.default | mdx_escape }}.{% endif %}{% else %}TBD{% endif %}
+{% set help_text = param.help | collapse_whitespace %}{% if help_text %}{{ help_text | mdx_escape }}{% if not help_text.endswith('.') %}.{% endif %}{% if param.default and param.default is not callable %} Default: {{ param.default | render_default | mdx_escape }}.{% endif %}{% else %}TBD{% endif %}
 
 </dd>
 {%- endfor %}

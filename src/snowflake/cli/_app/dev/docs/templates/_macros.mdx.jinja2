@@ -15,7 +15,7 @@
 {%- endif %}
 <dd>
 
-{% set help_text = param.help | collapse_whitespace %}{% if help_text %}{{ help_text | mdx_escape }}{% if not help_text.endswith('.') %}.{% endif %}{% if show_default and param.default is not none and param.default != "" %} Default: {{ param.default | mdx_escape }}.{% endif %}{% else %}TBD{% endif %}
+{% set help_text = param.help | collapse_whitespace %}{% if help_text %}{{ help_text | mdx_escape }}{% if not help_text.endswith('.') %}.{% endif %}{% if show_default and param.default is not none and param.default != "" and param.default is not callable %} Default: {{ param.default | render_default | mdx_escape }}.{% endif %}{% else %}TBD{% endif %}
 
 </dd>
 {%- endfor %}

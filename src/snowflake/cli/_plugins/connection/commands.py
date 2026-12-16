@@ -282,6 +282,48 @@ def _password_callback(ctx: Context, param: Parameter, value: str):
                 ),
                 output="Wrote new connection my_conn to <user-home>/.snowflake/config.toml",
             ),
+            Example(
+                description=plain_text(
+                    "The following example shows the format of typical values, "
+                    "passed on the command line instead of at the prompts. The ",
+                    code("--account"),
+                    " value is your ",
+                    link("/user-guide/admin-account-identifier", "account identifier"),
+                    " in the ",
+                    code("<orgname>-<account_name>"),
+                    " format. You typically don't need ",
+                    code("--host"),
+                    "; if you do specify it, use the full host name, such as ",
+                    code("myorganization-myaccount.snowflakecomputing.com"),
+                    ". With the default configuration, ",
+                    code("snow connection add"),
+                    " saves the connection in ",
+                    code("connections.toml"),
+                    " if that file exists; otherwise it saves it in ",
+                    code("config.toml"),
+                    ". The command reports the destination path.",
+                ),
+                command=(
+                    "snow connection add --connection-name my_conn \\\n"
+                    "  --account myorganization-myaccount \\\n"
+                    "  --user jdoe \\\n"
+                    "  --role analyst \\\n"
+                    "  --warehouse my_wh \\\n"
+                    "  --database my_db \\\n"
+                    "  --schema public \\\n"
+                    "  --no-interactive"
+                ),
+                output=(
+                    "# (default configuration)\n"
+                    "[connections.my_conn]\n"
+                    'account = "myorganization-myaccount"\n'
+                    'user = "jdoe"\n'
+                    'role = "analyst"\n'
+                    'warehouse = "my_wh"\n'
+                    'database = "my_db"\n'
+                    'schema = "public"'
+                ),
+            ),
         ),
     ),
 )
@@ -297,7 +339,9 @@ def add(
         None,
         "-a",
         *AccountOption.param_decls,
-        help="Account name to use when authenticating with Snowflake.",
+        help="Account name to use when authenticating with Snowflake. Specify the "
+        "[account identifier](/user-guide/admin-account-identifier), for example "
+        "`myorganization-myaccount`.",
         show_default=False,
     ),
     user: str = typer.Option(
@@ -343,7 +387,9 @@ def add(
         None,
         "-h",
         *HostOption.param_decls,
-        help="Host name the connection attempts to connect to Snowflake.",
+        help="Host name the connection attempts to connect to Snowflake. If you "
+        "don't specify a host, the connector builds it from the account "
+        "identifier, for example `myorganization-myaccount.snowflakecomputing.com`.",
     ),
     port: Optional[int] = typer.Option(
         None,
@@ -366,7 +412,10 @@ def add(
         None,
         "-A",
         *AuthenticatorOption.param_decls,
-        help="Chosen authenticator, if other than password-based",
+        help="Chosen authenticator, if other than password-based. For the "
+        "supported values, see the authenticator parameter in "
+        "[Python Connector API]"
+        "(/developer-guide/python-connector/python-connector-api#connect).",
     ),
     workload_identity_provider: Optional[str] = typer.Option(
         None,

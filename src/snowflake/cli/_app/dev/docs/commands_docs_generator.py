@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+from enum import Enum
 from typing import Any, List, Optional
 
 from click import Command
@@ -76,10 +77,18 @@ def collapse_whitespace(value: Optional[str]) -> str:
     return " ".join(str(value).split())
 
 
+def render_default(value: Any) -> str:
+    """Renders an option default for docs; enums show their value, not ``Class.MEMBER``."""
+    if isinstance(value, Enum):
+        value = value.value
+    return str(value)
+
+
 def _template_env_with_filters():
     env = get_template_environment()
     env.filters[get_main_option.__name__] = get_main_option
     env.filters[collapse_whitespace.__name__] = collapse_whitespace
+    env.filters[render_default.__name__] = render_default
     env.filters[mdx_escape.__name__] = mdx_escape
     env.filters[render_blocks_mdx.__name__] = render_blocks_mdx
     env.filters[render_paragraph_mdx.__name__] = render_paragraph_mdx

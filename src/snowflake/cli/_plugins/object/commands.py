@@ -388,7 +388,7 @@ def describe(
                 " arguments, or pass a full definition with ",
                 code("--json"),
                 ". For attribute names and valid values, see the ",
-                link("/sql-reference/sql-commands-all", "SQL command reference"),
+                link("/sql-reference/sql-all", "SQL command reference"),
                 ".",
             ),
             note(

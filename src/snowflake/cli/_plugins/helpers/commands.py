@@ -40,6 +40,8 @@ from snowflake.cli.api.commands.command_docs import (
     CommandDocs,
     Example,
     admonition,
+    bullet,
+    bullet_list,
     code,
     link,
     plain_text,
@@ -985,13 +987,102 @@ def _validate_and_save_connections_imported_from_snowsql(
         related=_HELPERS_RELATED,
         usage_notes=(
             plain_text(
-                "This command helps you migrate from SnowSQL to ",
+                "This command only prints suggested ",
                 ref("sf-cli"),
-                " by identifying your SnowSQL environment variables and mapping them to "
-                "the corresponding ",
+                " mappings. It doesn't set or migrate environment variables.\n"
+                "It treats a ",
+                code("snowsql"),
+                " prefix without regard to case. Only the exact uppercase names in the "
+                "map get a suggestion. On Windows, the operating system stores "
+                "environment-variable names in uppercase, so ",
+                code("snowsql_account"),
+                " is read as ",
+                code("SNOWSQL_ACCOUNT"),
+                ". The command handles these names as follows:",
+            ),
+            bullet_list(
+                bullet(
+                    code("EXIT_ON_ERROR"),
+                    " isn't printed, because that name doesn't start with ",
+                    code("snowsql"),
+                    ".",
+                ),
+                bullet(
+                    code("snowsql_account"),
+                    " is reported unused on Unix-like systems, where the lowercase "
+                    "name is preserved. Only the exact uppercase name ",
+                    code("SNOWSQL_ACCOUNT"),
+                    " gets a suggestion. On Windows, that lowercase name is already "
+                    "uppercase, so the command suggests ",
+                    code("SNOWFLAKE_ACCOUNT"),
+                    ".",
+                ),
+                bullet(
+                    code("SNOWSQL_PASSWORD"),
+                    " is reported unused. The known password name is ",
+                    code("SNOWSQL_PWD"),
+                    ".",
+                ),
+                bullet(
+                    code("SNOWSQL_ACCOUNTNAME"),
+                    " is reported unused. The documented name is ",
+                    code("SNOWSQL_ACCOUNT"),
+                    ".",
+                ),
+                bullet(
+                    code("SNOWSQL_REGION"),
+                    " is suggested as ",
+                    code("SNOWFLAKE_ACCOUNT"),
+                    " (account identifier, not the region name). Put the ",
+                    link(
+                        "/user-guide/admin-account-identifier",
+                        "account identifier",
+                    ),
+                    " in ",
+                    code("SNOWFLAKE_ACCOUNT"),
+                    " or on the imported connection's ",
+                    code("account"),
+                    ". Don't copy the region name into the account. A region value "
+                    "already in the SnowSQL file is imported as ",
+                    code("region"),
+                    ". The default ",
+                    ref("sf-cli"),
+                    " doesn't read ",
+                    code("SNOWSQL_REGION"),
+                    " or ",
+                    code("SNOWFLAKE_REGION"),
+                    " while connecting.",
+                ),
+                bullet(
+                    code("SNOWSQL_PROXY_HOST"),
+                    " is suggested as ",
+                    code("HTTPS_PROXY or HTTP_PROXY host"),
+                    ". ",
+                    code("SNOWSQL_PROXY_PORT"),
+                    ", ",
+                    code("SNOWSQL_PROXY_USER"),
+                    ", and ",
+                    code("SNOWSQL_PROXY_PWD"),
+                    " are suggested as ",
+                    code("HTTPS_PROXY or HTTP_PROXY"),
+                    " followed by ",
+                    code("port"),
+                    ", ",
+                    code("username"),
+                    ", or ",
+                    code("password"),
+                    ". Those SnowSQL proxy variables aren't read while connecting.",
+                ),
+            ),
+            plain_text(
+                "For the connection mappings the default ",
                 ref("sf-cli"),
-                " environment variables. It displays information with suggested changes "
-                "and links to documentation.",
+                " connection behavior reads, see ",
+                link(
+                    "/user-guide/snowsql-migrate#label-snowsql-migration-env-var-mappings",
+                    "Manually migrate your environment variables",
+                ),
+                ".",
             ),
         ),
         examples=(

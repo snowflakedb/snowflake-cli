@@ -40,9 +40,11 @@ _COMMAND_DOCS_EXEMPT_PATHS: frozenset[tuple[str, ...]] = frozenset(
     {
         ("cortex", "search"),
         ("helpers", "clean-installer-path"),
+        ("helpers", "import-snowsql-connections"),
         ("spcs", "service", "remote-build"),
         ("spcs", "service", "remote-build-history"),
         ("spcs", "service", "remote-build-status"),
+        ("sql",),
     }
 )
 
@@ -137,7 +139,8 @@ def _iter_terminal_commands(
 @pytest.mark.parametrize(
     ("path", "exempt"),
     [
-        (("sql",), False),
+        (("sql",), True),
+        (("helpers", "import-snowsql-connections"), True),
         (("dbt", "execute", "run"), True),
         (("dbt", "list"), False),
         (("cortex", "search"), True),

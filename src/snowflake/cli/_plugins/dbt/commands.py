@@ -41,7 +41,6 @@ from snowflake.cli._plugins.stage.commands import copy as stage_copy
 from snowflake.cli.api.cli_global_context import get_cli_context
 from snowflake.cli.api.commands.command_docs import (
     DBT_DEPLOY_FORCE_WARNING,
-    DBT_LIVE_VERSION_REQUIRED,
     CommandDocs,
     Example,
     bullet,
@@ -236,7 +235,6 @@ add_object_command_aliases(
                 "/developer-guide/snowflake-cli/command-reference/stage-commands/copy"
             ),
         ),
-        banners=(DBT_LIVE_VERSION_REQUIRED,),
         usage_notes=(
             plain_text(
                 "Use the ",
@@ -476,7 +474,6 @@ def _github_actions_git_metadata() -> tuple[
                 + "cli-snow-dbt-deploy"
             ),
         ),
-        banners=(DBT_LIVE_VERSION_REQUIRED,),
         usage_notes=(
             plain_text(
                 "The ",
@@ -909,7 +906,7 @@ def deploy_dbt(
         None,
         "--git-commit",
         show_default=False,
-        help="Git commit hash to record in last_deployed_from metadata when deploying from a plain stage (e.g. SnowCLI temp stage). In GitHub Actions it is auto-detected when not provided.",
+        help="Git commit hash to record in last_deployed_from metadata when deploying from a stage that isn't a Git repository stage (for example, the SnowCLI temporary stage). In GitHub Actions it is auto-detected when not provided.",
         hidden=not FeatureFlag.ENABLE_DBT_GIT_METADATA.is_enabled(),
         callback=_git_commit_callback,
     ),
@@ -917,7 +914,7 @@ def deploy_dbt(
         None,
         "--git-branch",
         show_default=False,
-        help="Git branch name to record in last_deployed_from metadata when deploying from a plain stage (e.g. SnowCLI temp stage). In GitHub Actions it is auto-detected when not provided.",
+        help="Git branch name to record in last_deployed_from metadata when deploying from a stage that isn't a Git repository stage (for example, the SnowCLI temporary stage). In GitHub Actions it is auto-detected when not provided.",
         hidden=not FeatureFlag.ENABLE_DBT_GIT_METADATA.is_enabled(),
         callback=_git_branch_callback,
     ),
@@ -925,7 +922,7 @@ def deploy_dbt(
         None,
         "--git-url",
         show_default=False,
-        help="Git repository URL to record in last_deployed_from metadata when deploying from a plain stage (e.g. SnowCLI temp stage). In GitHub Actions it is auto-detected from GITHUB_SERVER_URL and GITHUB_REPOSITORY when not provided.",
+        help="Git repository URL to record in last_deployed_from metadata when deploying from a stage that isn't a Git repository stage (for example, the SnowCLI temporary stage). In GitHub Actions it is auto-detected from GITHUB_SERVER_URL and GITHUB_REPOSITORY when not provided.",
         hidden=not FeatureFlag.ENABLE_DBT_GIT_METADATA.is_enabled(),
         callback=_git_url_callback,
     ),

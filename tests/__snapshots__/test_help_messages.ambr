@@ -4338,7 +4338,10 @@
   | --connection-name              -n      TEXT     Name of the new connection.  |
   | --account,--accountname        -a      TEXT     Account name to use when     |
   |                                                 authenticating with          |
-  |                                                 Snowflake.                   |
+  |                                                 Snowflake. Specify the       |
+  |                                                 account identifier, for      |
+  |                                                 example                      |
+  |                                                 myorganization-myaccount.    |
   | --user,--username              -u      TEXT     Username to connect to       |
   |                                                 Snowflake.                   |
   | --password                     -p      TEXT     Snowflake password.          |
@@ -4350,7 +4353,12 @@
   | --schema,--schemaname          -s      TEXT     Schema to use on Snowflake.  |
   | --host                         -h      TEXT     Host name the connection     |
   |                                                 attempts to connect to       |
-  |                                                 Snowflake.                   |
+  |                                                 Snowflake. If you don't      |
+  |                                                 specify a host, the          |
+  |                                                 connector builds it from the |
+  |                                                 account identifier, for      |
+  |                                                 example                      |
+  |                                                 myorganization-myaccount.sn… |
   | --port                         -P      INTEGER  Port to communicate with on  |
   |                                                 the host.                    |
   | --protocol                             TEXT     Protocol to use for the      |
@@ -4360,7 +4368,11 @@
   |                                                 default Snowflake            |
   |                                                 deployment.                  |
   | --authenticator                -A      TEXT     Chosen authenticator, if     |
-  |                                                 other than password-based    |
+  |                                                 other than password-based.   |
+  |                                                 For the supported values,    |
+  |                                                 see the authenticator        |
+  |                                                 parameter in Python          |
+  |                                                 Connector API.               |
   | --workload-identity-provider   -W      TEXT     Workload identity provider   |
   |                                                 type                         |
   | --private-key,--private-key-…  -k      TEXT     Path to file containing      |
@@ -4421,6 +4433,32 @@
   | Private key passphrase: <key-description>                                    |
   | Wrote new connection <connection-name> to config.toml                        |
   | Output: Wrote new connection my_conn to <user-home>/.snowflake/config.toml   |
+  |                                                                              |
+  | The following example shows the format of typical values, passed on the      |
+  | command line instead of at the prompts. The --account value is your account  |
+  | identifier in the <orgname>-<account_name> format. You typically don't need  |
+  | --host; if you do specify it, use the full host name, such as                |
+  | myorganization-myaccount.snowflakecomputing.com. With the default            |
+  | configuration, snow connection add saves the connection in connections.toml  |
+  | if that file exists; otherwise it saves it in config.toml. The command       |
+  | reports the destination path.                                                |
+  | snow connection add --connection-name my_conn \                              |
+  |   --account myorganization-myaccount \                                       |
+  |   --user jdoe \                                                              |
+  |   --role analyst \                                                           |
+  |   --warehouse my_wh \                                                        |
+  |   --database my_db \                                                         |
+  |   --schema public \                                                          |
+  |   --no-interactive                                                           |
+  | Output:                                                                      |
+  | # (default configuration)                                                    |
+  | [connections.my_conn]                                                        |
+  | account = "myorganization-myaccount"                                         |
+  | user = "jdoe"                                                                |
+  | role = "analyst"                                                             |
+  | warehouse = "my_wh"                                                          |
+  | database = "my_db"                                                           |
+  | schema = "public"                                                            |
   +------------------------------------------------------------------------------+
   +- Related topics -------------------------------------------------------------+
   | • https://docs.snowflake.com/en/developer-guide/snowflake-cli/index          |
@@ -5177,31 +5215,39 @@
   |                                                         last_deployed_from   |
   |                                                         metadata when        |
   |                                                         deploying from a     |
-  |                                                         plain stage (e.g.    |
-  |                                                         SnowCLI temp stage). |
-  |                                                         In GitHub Actions it |
-  |                                                         is auto-detected     |
-  |                                                         when not provided.   |
+  |                                                         stage that isn't a   |
+  |                                                         Git repository stage |
+  |                                                         (for example, the    |
+  |                                                         SnowCLI temporary    |
+  |                                                         stage). In GitHub    |
+  |                                                         Actions it is        |
+  |                                                         auto-detected when   |
+  |                                                         not provided.        |
   | --git-branch                                      TEXT  Git branch name to   |
   |                                                         record in            |
   |                                                         last_deployed_from   |
   |                                                         metadata when        |
   |                                                         deploying from a     |
-  |                                                         plain stage (e.g.    |
-  |                                                         SnowCLI temp stage). |
-  |                                                         In GitHub Actions it |
-  |                                                         is auto-detected     |
-  |                                                         when not provided.   |
+  |                                                         stage that isn't a   |
+  |                                                         Git repository stage |
+  |                                                         (for example, the    |
+  |                                                         SnowCLI temporary    |
+  |                                                         stage). In GitHub    |
+  |                                                         Actions it is        |
+  |                                                         auto-detected when   |
+  |                                                         not provided.        |
   | --git-url                                         TEXT  Git repository URL   |
   |                                                         to record in         |
   |                                                         last_deployed_from   |
   |                                                         metadata when        |
   |                                                         deploying from a     |
-  |                                                         plain stage (e.g.    |
-  |                                                         SnowCLI temp stage). |
-  |                                                         In GitHub Actions it |
-  |                                                         is auto-detected     |
-  |                                                         from                 |
+  |                                                         stage that isn't a   |
+  |                                                         Git repository stage |
+  |                                                         (for example, the    |
+  |                                                         SnowCLI temporary    |
+  |                                                         stage). In GitHub    |
+  |                                                         Actions it is        |
+  |                                                         auto-detected from   |
   |                                                         GITHUB_SERVER_URL    |
   |                                                         and                  |
   |                                                         GITHUB_REPOSITORY    |
@@ -9619,6 +9665,8 @@
   |   dcm-projects-overview                                                      |
   | • https://docs.snowflake.com/en/user-guide/dcm-projects/                     |
   |   dcm-projects-use#label-dcm-projects-deploy                                 |
+  | • https://docs.snowflake.com/en/user-guide/dcm-projects/                     |
+  |   dcm-projects-supported-entities#label-dcm-projects-env-vars-supply-values  |
   +------------------------------------------------------------------------------+
   
   
@@ -10100,6 +10148,8 @@
   |   dcm-projects-overview                                                      |
   | • https://docs.snowflake.com/en/user-guide/dcm-projects/                     |
   |   dcm-projects-use#label-dcm-projects-plan                                   |
+  | • https://docs.snowflake.com/en/user-guide/dcm-projects/                     |
+  |   dcm-projects-supported-entities#label-dcm-projects-env-vars-supply-values  |
   +------------------------------------------------------------------------------+
   
   
@@ -10198,6 +10248,8 @@
   |   dcm-projects-overview                                                      |
   | • https://docs.snowflake.com/en/user-guide/dcm-projects/                     |
   |   dcm-projects-pipelines#label-dcm-projects-pipelines-preview                |
+  | • https://docs.snowflake.com/en/user-guide/dcm-projects/                     |
+  |   dcm-projects-supported-entities#label-dcm-projects-env-vars-supply-values  |
   +------------------------------------------------------------------------------+
   
   
@@ -10501,6 +10553,8 @@
   |   dcm-projects-overview                                                      |
   | • https://docs.snowflake.com/en/user-guide/dcm-projects/                     |
   |   dcm-projects-pipelines#label-dcm-projects-pipelines-test                   |
+  | • https://docs.snowflake.com/en/user-guide/dcm-projects/                     |
+  |   dcm-projects-supported-entities#label-dcm-projects-env-vars-supply-values  |
   +------------------------------------------------------------------------------+
   
   
@@ -11177,11 +11231,15 @@
   | snow feedback --rating 4 --yes                                               |
   |                                                                              |
   | Send a rating and a note. Agents should name the command, what they          |
-  | expected, and what happened — not a copy of customer SQL.                    |
+  | expected, and what happened. Don't paste customer SQL.                       |
   | snow feedback --rating 2 --message "snow sql compilation error did not point |
   | at the typo" --yes                                                           |
   +------------------------------------------------------------------------------+
   +- Related topics -------------------------------------------------------------+
+  | • https://docs.snowflake.com/en/developer-guide/snowflake-cli/index          |
+  | • Snowflake CLI command reference                                            |
+  |   https://docs.snowflake.com/en/developer-guide/snowflake-cli/               |
+  |   command-reference/overview                                                 |
   | • Snowflake CLI GitHub issues                                                |
   |   https://github.com/snowflakedb/snowflake-cli/issues                        |
   +------------------------------------------------------------------------------+
@@ -18933,8 +18991,7 @@
   |   https://docs.snowflake.com/en/developer-guide/snowflake-cli/               |
   |   command-reference/overview                                                 |
   | • Installing Snowflake CLI                                                   |
-  |   https://docs.snowflake.com/en/developer-guide/snowflake-cli/installation/  |
-  |   installation                                                               |
+  |   https://docs.snowflake.com/en/developer-guide/snowflake-cli/installation   |
   +------------------------------------------------------------------------------+
   
   
