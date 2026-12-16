@@ -968,6 +968,63 @@ def test_stage_remove_quoted(mock_execute, runner, mock_cursor):
     mock_execute.assert_called_once_with("remove '@\"stage name\"/my/file/foo.csv'")
 
 
+@pytest.mark.parametrize("stage", ["@~", "~"])
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+def test_stage_remove_user_stage(mock_execute, stage, runner, mock_cursor):
+    mock_execute.return_value = mock_cursor(["row"], [])
+    result = runner.invoke(["stage", "remove", "-c", "empty", stage, "file.csv"])
+    assert result.exit_code == 0, result.output
+    mock_execute.assert_called_once_with("remove '@~/file.csv'")
+
+
+@pytest.mark.parametrize("stage", ["@~/dir", "~/dir"])
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+def test_stage_remove_user_stage_with_directory_is_rejected(
+    mock_execute, stage, runner, mock_cursor
+):
+    result = runner.invoke(["stage", "remove", "-c", "empty", stage, "file.csv"])
+    assert result.exit_code == 1, result.output
+    assert "Specified name '~/dir' is not valid name." in result.output
+    mock_execute.assert_not_called()
+
+
+@pytest.mark.parametrize("file_name", ["it's.csv", "my file.csv"])
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+def test_stage_remove_user_stage_quotes_file_name(
+    mock_execute, file_name, runner, mock_cursor
+):
+    mock_execute.return_value = mock_cursor(["row"], [])
+    result = runner.invoke(["stage", "remove", "-c", "empty", "@~", file_name])
+    assert result.exit_code == 0, result.output
+    mock_execute.assert_called_once_with(
+        "remove " + to_string_literal(f"@~/{file_name}")
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["stage", "create"],
+        ["stage", "describe"],
+        ["stage", "drop"],
+    ],
+)
+@pytest.mark.parametrize("stage", ["@~", "~"])
+@mock.patch("snowflake.cli._plugins.object.commands.ObjectManager.execute_query")
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+def test_stage_commands_reject_user_stage(
+    mock_stage_execute, mock_object_execute, stage, command, runner
+):
+    result = runner.invoke([*command, stage, "-c", "empty"])
+    assert result.exit_code == 1, result.output
+    assert (
+        "The user stage '@~' is not supported by this command. Use a named stage."
+        in " ".join(result.output.split())
+    )
+    mock_stage_execute.assert_not_called()
+    mock_object_execute.assert_not_called()
+
+
 @mock.patch(f"{STAGE_MANAGER}.execute_query")
 def test_stage_print_result_for_put_directory(
     mock_execute, mock_cursor, runner, os_agnostic_snapshot

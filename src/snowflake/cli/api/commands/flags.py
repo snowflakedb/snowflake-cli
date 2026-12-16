@@ -35,12 +35,16 @@ from snowflake.cli.api.config import (
 )
 from snowflake.cli.api.connections import ConnectionContext
 from snowflake.cli.api.console import cli_console
-from snowflake.cli.api.exceptions import CliArgumentError
+from snowflake.cli.api.exceptions import (
+    CliArgumentError,
+    FQNNameError,
+    UserStageNotSupportedError,
+)
 from snowflake.cli.api.identifiers import FQN
 from snowflake.cli.api.output.formats import OutputFormat
 from snowflake.cli.api.secret import SecretType
 from snowflake.cli.api.secure_path import SecurePath
-from snowflake.cli.api.stage_path import StagePath
+from snowflake.cli.api.stage_path import USER_STAGE_PREFIX, StagePath
 from snowflake.cli.api.utils.path_utils import is_stage_path
 from snowflake.cli.api.utils.tty import is_tty_interactive
 from snowflake.cli.api.utils.types import try_cast_to_int
@@ -789,10 +793,26 @@ class IdentifierType(click.ParamType):
 
 
 class IdentifierStageType(click.ParamType):
+    """Named stage argument.
+
+    The user stage (`@~` or `~`) is rejected unless `allow_user_stage` is set.
+    Anything else starting with `~` (for example `@~/dir`) is an invalid name.
+    """
+
     name = "TEXT"
 
+    def __init__(self, allow_user_stage: bool = False):
+        self.allow_user_stage = allow_user_stage
+
     def convert(self, value, param, ctx):
-        return FQN.from_stage(value)
+        stage = StagePath.strip_at_prefix(value)
+        if not stage.startswith(USER_STAGE_PREFIX):
+            return FQN.from_stage(value)
+        if stage != USER_STAGE_PREFIX:
+            raise FQNNameError(stage)
+        if not self.allow_user_stage:
+            raise UserStageNotSupportedError()
+        return FQN.from_stage(USER_STAGE_PREFIX)
 
 
 class IdentifierStagePathType(click.ParamType):
@@ -852,10 +872,16 @@ def identifier_argument(
 
 
 def identifier_stage_argument(
-    sf_object: str, example: str, callback: Callable | None = None
+    sf_object: str,
+    example: str,
+    callback: Callable | None = None,
+    allow_user_stage: bool = False,
 ) -> typer.Argument:
     return identifier_argument(
-        sf_object, example, click_type=IdentifierStageType(), callback=callback
+        sf_object,
+        example,
+        click_type=IdentifierStageType(allow_user_stage=allow_user_stage),
+        callback=callback,
     )
 
 

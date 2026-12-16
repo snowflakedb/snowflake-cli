@@ -86,6 +86,9 @@ app = SnowTyperFactory(
 )
 
 StageNameArgument = identifier_stage_argument(sf_object="stage", example="@my_stage")
+StageNameOrUserStageArgument = identifier_stage_argument(
+    sf_object="stage", example="@my_stage", allow_user_stage=True
+)
 StagePathArgument = identifier_stage_path_argument(
     sf_object="stage", example="@my_stage/path"
 )
@@ -404,7 +407,7 @@ def stage_create(
     ),
 )
 def stage_remove(
-    stage_name: FQN = StageNameArgument,
+    stage_name: FQN = StageNameOrUserStageArgument,
     file_name: str = typer.Argument(
         ...,
         help="Name of the file to remove.",

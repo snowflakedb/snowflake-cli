@@ -299,6 +299,13 @@ class FQNNameError(CliError):
         super().__init__(f"Specified name '{name}' is not valid name.")
 
 
+class UserStageNotSupportedError(CliError):
+    def __init__(self):
+        super().__init__(
+            "The user stage '@~' is not supported by this command. Use a named stage."
+        )
+
+
 class FQNInconsistencyError(CliError):
     def __init__(self, part: str, name: str):
         super().__init__(

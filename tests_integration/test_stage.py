@@ -104,6 +104,31 @@ def test_stage(runner, snowflake_session, test_database, tmp_path):
 
 
 @pytest.mark.integration
+def test_stage_remove_from_user_stage(runner, snowflake_session, tmp_path):
+    filename = f"remove_from_user_stage_{time.time_ns()}.txt"
+    file_path = tmp_path / filename
+    file_path.write_text("content")
+
+    result = runner.invoke_with_connection_json(["stage", "copy", str(file_path), "@~"])
+    assert result.exit_code == 0, result.output
+
+    try:
+        result = runner.invoke_with_connection_json(["stage", "remove", "@~", filename])
+        assert result.exit_code == 0, result.output
+        # A single-row result is serialized as an object, not as a list of rows.
+        removed_rows = result.json if isinstance(result.json, list) else [result.json]
+        assert any(filename in str(row.get("name")) for row in removed_rows)
+
+        expect = snowflake_session.execute_string("list @~")
+        assert not any(
+            filename in str(row.get("name"))
+            for row in row_from_snowflake_session(expect)
+        )
+    finally:
+        snowflake_session.execute_string(f"remove @~/{filename}")
+
+
+@pytest.mark.integration
 def test_stage_get_recursive(
     runner,
     snowflake_session,
