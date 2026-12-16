@@ -19,6 +19,11 @@ from unittest import mock
 
 import pytest
 import yaml
+from snowflake.cli._plugins.dcm.import_selection import (
+    ImportObject,
+    ImportScope,
+    ImportSelection,
+)
 from snowflake.cli._plugins.dcm.manager import (
     SOURCES_FOLDER,
     DCMProjectManager,
@@ -774,6 +779,59 @@ def test_test_project(mock_execute_query):
 
     mock_execute_query.assert_called_once_with(
         query="EXECUTE DCM PROJECT IDENTIFIER('my_project') TEST ALL"
+    )
+
+
+@mock.patch(execute_query_with_params)
+def test_import_definitions_scopes(mock_execute_with_params):
+    mgr = DCMProjectManager()
+    selection = ImportSelection(
+        scopes=(ImportScope(database="MY_DB", schema="PUBLIC", types=("TABLE",)),)
+    )
+    mgr.import_definitions(selection=selection)
+
+    mock_execute_with_params.assert_called_once_with(
+        query="SELECT SYSTEM$DDL_TO_DCM_DEFINITIONS(?)",
+        params=[
+            json.dumps(
+                {
+                    "scopes": [
+                        {"database": "MY_DB", "schemas": ["PUBLIC"], "types": ["TABLE"]}
+                    ]
+                }
+            )
+        ],
+    )
+
+
+@mock.patch(execute_query_with_params)
+def test_import_definitions_objects(mock_execute_with_params):
+    mgr = DCMProjectManager()
+    selection = ImportSelection(
+        objects=(
+            ImportObject(object_type="TABLE", name="MY_DB.PUBLIC.T1"),
+            ImportObject(
+                object_type="PROCEDURE", name="MY_DB.PUBLIC.P1(NUMBER, VARCHAR)"
+            ),
+        )
+    )
+    mgr.import_definitions(selection=selection)
+
+    mock_execute_with_params.assert_called_once_with(
+        query="SELECT SYSTEM$DDL_TO_DCM_DEFINITIONS(?)",
+        params=[
+            json.dumps(
+                {
+                    "objects": [
+                        {"type": "TABLE", "name": "MY_DB.PUBLIC.T1"},
+                        {
+                            "type": "PROCEDURE",
+                            "name": "MY_DB.PUBLIC.P1(NUMBER, VARCHAR)",
+                        },
+                    ]
+                }
+            )
+        ],
     )
 
 

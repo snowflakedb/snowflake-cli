@@ -19,6 +19,7 @@ from pathlib import Path, PurePath
 from tempfile import TemporaryDirectory
 from typing import List, Set, cast
 
+from snowflake.cli._plugins.dcm.import_selection import ImportSelection
 from snowflake.cli._plugins.dcm.models import (
     DEFAULT_WAREHOUSE_SIZE,
     MANIFEST_FILE_NAME,
@@ -463,6 +464,21 @@ class DCMProjectManager(SqlExecutionMixin):
         if output_path:
             query += f" OUTPUT_PATH {output_path}"
         return self._execute_with_optional_env_vars(query, env_vars)
+
+    def import_definitions(
+        self,
+        selection: ImportSelection,
+    ) -> SnowflakeCursor:
+        log.debug(
+            "Running DCM import_definitions manager operation (scopes=%d, objects=%d).",
+            len(selection.scopes),
+            len(selection.objects),
+        )
+        query = "SELECT SYSTEM$DDL_TO_DCM_DEFINITIONS(?)"
+        return self.execute_query_with_params(
+            query=query,
+            params=[json.dumps(selection.to_json())],
+        )
 
     def _execute_with_optional_env_vars(
         self, query: str, env_vars: dict[str, str] | None
