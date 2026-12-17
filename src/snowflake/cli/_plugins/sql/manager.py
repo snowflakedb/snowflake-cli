@@ -71,7 +71,7 @@ def _echo_repl_statement(statement: str | None) -> None:
 class SqlManager(SqlExecutionMixin):
     on_compiled_success = None
 
-    def execute(
+    def compile(
         self,
         query: str | None,
         files: List[Path] | None,
@@ -81,15 +81,9 @@ class SqlManager(SqlExecutionMixin):
         single_transaction: bool = False,
         template_syntax_config: SQLTemplateSyntaxConfig = SQLTemplateSyntaxConfig(),
         local_only: bool = False,
-    ) -> Tuple[ExpectedResultsCount, Iterable[SnowflakeCursor]]:
-        """Reads, transforms and execute statements from input.
-
-        Only one input can be consumed at a time.
-        When no compilation errors are detected, the sequence on queries
-        in executed and returned as tuple.
-
-        Throws an exception ff multiple inputs are provided.
-        """
+        dry_run: bool = False,
+    ) -> Tuple[ExpectedResultsCount, List[CompiledStatement]]:
+        """Reads, renders, and compiles statements from input without executing them."""
         query = sys.stdin.read() if std_in else query
 
         stmt_operators = []
@@ -178,14 +172,47 @@ class SqlManager(SqlExecutionMixin):
             raise CliSqlError("SQL rendering error")
 
         if single_transaction:
-            logger.info("disabling AUTOCOMMIT")
-            self.disable_autocommit()
+            if not dry_run:
+                logger.info("disabling AUTOCOMMIT")
+                self.disable_autocommit()
             compiled_statements = [
                 CompiledStatement(statement="BEGIN;"),
                 *compiled_statements,
                 CompiledStatement(statement="COMMIT;"),
             ]
             expected_results_cnt = len(compiled_statements)
+
+        return expected_results_cnt, compiled_statements
+
+    def execute(
+        self,
+        query: str | None,
+        files: List[Path] | None,
+        std_in: bool,
+        data: Dict | None = None,
+        retain_comments: bool = False,
+        single_transaction: bool = False,
+        template_syntax_config: SQLTemplateSyntaxConfig = SQLTemplateSyntaxConfig(),
+        local_only: bool = False,
+    ) -> Tuple[ExpectedResultsCount, Iterable[SnowflakeCursor]]:
+        """Reads, transforms and execute statements from input.
+
+        Only one input can be consumed at a time.
+        When no compilation errors are detected, the sequence on queries
+        in executed and returned as tuple.
+
+        Throws an exception ff multiple inputs are provided.
+        """
+        expected_results_cnt, compiled_statements = self.compile(
+            query,
+            files,
+            std_in,
+            data=data,
+            retain_comments=retain_comments,
+            single_transaction=single_transaction,
+            template_syntax_config=template_syntax_config,
+            local_only=local_only,
+        )
 
         cursor_class = SnowflakeCursor if get_cli_context().is_repl else VerboseCursor
         return expected_results_cnt, self._execute_compiled_statements(
