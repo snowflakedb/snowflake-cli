@@ -19,8 +19,8 @@ from unittest import mock
 
 import pytest
 from snowflake.cli._app.telemetry import CLITelemetryField, TelemetryEvent
+from snowflake.cli._plugins.dbt.commands import DbtExecuteGroup
 from snowflake.cli._plugins.dbt.constants import (
-    DBT_COMMANDS,
     OUTPUT_COLUMN_NAME,
     RESULT_COLUMN_NAME,
 )
@@ -81,7 +81,7 @@ def _fresh_metrics():
 # ── success paths ────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("verb", DBT_COMMANDS)
+@pytest.mark.parametrize("verb", DbtExecuteGroup.KNOWN_COMMANDS)
 def test_execute_success_emits_process_then_fetch(
     mock_connect, mock_cursor, runner, verb
 ):

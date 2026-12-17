@@ -20,10 +20,12 @@ import logging
 import os
 from typing import Optional, get_type_hints
 
+import click
 import typer
 from click import types
+from click.shell_completion import CompletionItem
+from rich.markup import escape
 from snowflake.cli._plugins.dbt.constants import (
-    DBT_COMMANDS,
     DBT_PROJECTS_PROFILES_FILENAME,
     ENV_FILENAME,
     OUTPUT_COLUMN_NAME,
@@ -52,10 +54,15 @@ from snowflake.cli.api.commands.command_docs import (
 from snowflake.cli.api.commands.decorators import global_options_with_connection
 from snowflake.cli.api.commands.flags import identifier_argument, like_option
 from snowflake.cli.api.commands.overrideable_parameter import OverrideableOption
-from snowflake.cli.api.commands.snow_typer import SnowTyperFactory
+from snowflake.cli.api.commands.snow_typer import SnowTyperFactory, SortedTyperGroup
 from snowflake.cli.api.console.console import cli_console
 from snowflake.cli.api.constants import ObjectType
-from snowflake.cli.api.exceptions import CliArgumentError, CliError
+from snowflake.cli.api.errno import DBT_UNSUPPORTED_COMMAND
+from snowflake.cli.api.exceptions import (
+    CliArgumentError,
+    CliError,
+    DbtUnsupportedCommandError,
+)
 from snowflake.cli.api.feature_flags import FeatureFlag
 from snowflake.cli.api.identifiers import FQN
 from snowflake.cli.api.output.types import (
@@ -64,7 +71,9 @@ from snowflake.cli.api.output.types import (
     QueryResult,
     StreamResult,
 )
+from snowflake.cli.api.sanitizers import sanitize_for_terminal
 from snowflake.cli.api.secure_path import SecurePath
+from snowflake.connector import DatabaseError
 
 app = SnowTyperFactory(
     name="dbt",
@@ -1081,11 +1090,118 @@ def logs(
     )
 
 
+# Name of the single handler registered on the execute group. Every command
+# name resolves to it; see DbtExecuteGroup.get_command.
+PASSTHROUGH_COMMAND_NAME = "dbt-command"
+
+# Where DbtExecuteGroup.resolve_command leaves the command the user typed.
+TYPED_COMMAND_META_KEY = "snowflake.cli.dbt.execute.typed_command"
+
+SUPPORTED_COMMANDS_DOCS_URL = (
+    "https://docs.snowflake.com/en/user-guide/data-engineering/"
+    "dbt-projects-on-snowflake-supported-commands"
+)
+
+
+class DbtExecuteGroup(SortedTyperGroup):
+    """``snow dbt execute`` forwards any subcommand straight through to dbt.
+
+    The CLI keeps no allow-list of dbt commands: whatever command the user
+    types after the project name is passed through and validated server-side by
+    ``EXECUTE DBT PROJECT``, which enforces its own ``DBT_ALLOWED_COMMANDS`` list
+    and returns a clear "not supported" error for anything it rejects. A single
+    passthrough handler backs every command name; the command actually typed is
+    kept in ``ctx.meta`` for the handler to read.
+    """
+
+    # Commands we recognize. They drive tab completion, and they are the only
+    # command names that appear in telemetry and the connector application
+    # name. get_command still accepts any name, so this list can lag the
+    # backend without blocking anything.
+    KNOWN_COMMANDS = (
+        "build",
+        "check",
+        "clean",
+        "clone",
+        "compile",
+        "debug",
+        "deps",
+        "deps_compile",
+        "docs",
+        "list",
+        "ls",
+        "parse",
+        "retry",
+        "run",
+        "run-operation",
+        "seed",
+        "show",
+        "snapshot",
+        "source",
+        "test",
+    )
+
+    def get_command(self, ctx: click.Context, name: str) -> Optional[click.Command]:
+        # Forward every real command name to the passthrough handler instead of
+        # raising "No such command", so commands the CLI doesn't know about reach
+        # the backend rather than being rejected locally. Look the handler up by
+        # name (rather than "the only registered command") so this can never
+        # silently misroute if another command is ever registered on this group.
+        # Option-like tokens (e.g. "--help", "-h") must still return None so
+        # Click's group help fallback keeps working; dbt commands are never flags.
+        if name.startswith("-") or self._is_rejected_token(name):
+            return None
+        return self.commands.get(PASSTHROUGH_COMMAND_NAME)
+
+    @staticmethod
+    def _is_rejected_token(name: str) -> bool:
+        # The backend reads an empty, padded or bare "dbt" command as an empty
+        # args string and runs `dbt run`, so these never reach it.
+        return name != name.strip() or name in ("", "dbt")
+
+    def resolve_command(
+        self, ctx: click.Context, args: list[str]
+    ) -> tuple[Optional[str], Optional[click.Command], list[str]]:
+        # Click treats tokens such as " " as option-like and prints group help with
+        # exit 0. Fail them explicitly so a script with an empty $CMD gets exit 2.
+        if (
+            args
+            and not ctx.resilient_parsing
+            and not args[0].startswith("-")
+            and self._is_rejected_token(args[0])
+        ):
+            ctx.fail(f"No such command {args[0]!r}.")
+        name, command, remaining_args = super().resolve_command(ctx, args)
+        if command is None:
+            return name, command, remaining_args
+        # Click names the sub-context after the typed token, and that name ends
+        # up in ctx.command_path, which telemetry and the connector application
+        # name are built from. Keep free-form text out of both by naming the
+        # context after the handler unless the token is a command we know.
+        ctx.meta[TYPED_COMMAND_META_KEY] = name
+        if name not in self.KNOWN_COMMANDS:
+            name = PASSTHROUGH_COMMAND_NAME
+        return name, command, remaining_args
+
+    def shell_complete(
+        self, ctx: click.Context, incomplete: str
+    ) -> list[CompletionItem]:
+        hints = [
+            CompletionItem(command)
+            for command in self.KNOWN_COMMANDS
+            if command.startswith(incomplete)
+        ]
+        return hints + super().shell_complete(ctx, incomplete)
+
+
 dbt_execute_app = SnowTyperFactory(
     name="execute",
-    help="Execute a dbt command on Snowflake. Subcommand name and all "
-    "parameters following it will be passed over to dbt.",
+    help="Execute a dbt command on Snowflake. The command after the project "
+    "name and everything following it are passed through to dbt and validated "
+    "by Snowflake. For the commands Snowflake supports, see "
+    f"{SUPPORTED_COMMANDS_DOCS_URL}.",
     subcommand_metavar="DBT_COMMAND",
+    group_class=DbtExecuteGroup,
 )
 app.add_typer(dbt_execute_app)
 
@@ -1174,84 +1290,95 @@ def before_callback(
     pass
 
 
-for cmd in DBT_COMMANDS:
-
-    @dbt_execute_app.command(
-        name=cmd,
-        requires_connection=False,
-        requires_global_options=False,
-        context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
-        help=f"Execute {cmd} command on Snowflake. Command name and all parameters following it will be passed over to dbt.",
-        add_help_option=False,
+# A single passthrough handler backs every dbt command. DbtExecuteGroup routes
+# any subcommand name to it. It is hidden so it stays out of help, completion,
+# `snow --structure` and the generated docs.
+@dbt_execute_app.command(
+    name=PASSTHROUGH_COMMAND_NAME,
+    hidden=True,
+    requires_connection=False,
+    requires_global_options=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Execute a dbt command on Snowflake. Command name and all parameters following it will be passed over to dbt.",
+    add_help_option=False,
+)
+def _dbt_execute(
+    ctx: typer.Context,
+) -> CommandResult:
+    dbt_cli_args = ctx.args
+    dbt_command = ctx.meta.get(TYPED_COMMAND_META_KEY, ctx.info_name)
+    name = FQN.from_string(ctx.parent.params["name"])
+    run_async = ctx.parent.params["run_async"]
+    dbt_version = ctx.parent.params.get("dbt_version")
+    environment = ctx.parent.params.get("environment")
+    env_vars = ctx.parent.params.get("env_vars")
+    use_shell_env_vars = ctx.parent.params.get("use_shell_env_vars", False)
+    writeback = ctx.parent.params.get("writeback")
+    imports = ctx.parent.params.get("imports")
+    external_access_integrations = ctx.parent.params.get("external_access_integrations")
+    execute_args = (
+        dbt_command,
+        name,
+        run_async,
+        dbt_version,
+        environment,
+        env_vars,
+        *dbt_cli_args,
     )
-    def _dbt_execute(
-        ctx: typer.Context,
-    ) -> CommandResult:
-        dbt_cli_args = ctx.args
-        dbt_command = ctx.command.name
-        name = FQN.from_string(ctx.parent.params["name"])
-        run_async = ctx.parent.params["run_async"]
-        dbt_version = ctx.parent.params.get("dbt_version")
-        environment = ctx.parent.params.get("environment")
-        env_vars = ctx.parent.params.get("env_vars")
-        use_shell_env_vars = ctx.parent.params.get("use_shell_env_vars", False)
-        writeback = ctx.parent.params.get("writeback")
-        imports = ctx.parent.params.get("imports")
-        external_access_integrations = ctx.parent.params.get(
-            "external_access_integrations"
-        )
-        execute_args = (
-            dbt_command,
-            name,
-            run_async,
-            dbt_version,
-            environment,
-            env_vars,
-            *dbt_cli_args,
-        )
-        dbt_manager = DBTManager()
 
-        if run_async is True:
-            result = dbt_manager.execute(
+    def run():
+        try:
+            return DBTManager().execute(
                 *execute_args,
                 use_shell_env_vars=use_shell_env_vars,
                 writeback=writeback,
                 imports=imports,
                 external_access_integrations=external_access_integrations,
             )
-            return MessageResult(
-                f"Command submitted. You can check the result with `snow sql -q \"select execution_status from table(information_schema.query_history_by_user()) where query_id in ('{result.sfqid}');\"`"
-            )
+        except DatabaseError as err:
+            # The server rejects unknown commands before running anything, so
+            # report them as a usage error (exit code 2), the same way a
+            # CLI-side check would.
+            if err.errno == DBT_UNSUPPORTED_COMMAND:
+                raise DbtUnsupportedCommandError(
+                    f"{sanitize_for_terminal(err.raw_msg)} For the commands Snowflake supports, see "
+                    f"{SUPPORTED_COMMANDS_DOCS_URL}.",
+                    ctx=ctx.parent,
+                ) from err
+            raise
 
-        with cli_console.spinner() as spinner:
-            spinner.add_task(description=f"Executing 'dbt {dbt_command}'", total=None)
-            result = dbt_manager.execute(
-                *execute_args,
-                use_shell_env_vars=use_shell_env_vars,
-                writeback=writeback,
-                imports=imports,
-                external_access_integrations=external_access_integrations,
-            )
+    if run_async is True:
+        result = run()
+        return MessageResult(
+            f"Command submitted. You can check the result with `snow sql -q \"select execution_status from table(information_schema.query_history_by_user()) where query_id in ('{result.sfqid}');\"`"
+        )
 
-            metrics = get_cli_context().metrics
-            with metrics.span("cmd.dbt.execute.fetch"):
-                try:
-                    with metrics.span("cmd.dbt.execute.fetch.columns"):
-                        columns = [column.name for column in result.description]
-                        success_column_index = columns.index(RESULT_COLUMN_NAME)
-                        stdout_column_index = columns.index(OUTPUT_COLUMN_NAME)
-                except ValueError:
-                    raise CliError("Malformed server response")
-                try:
-                    with metrics.span("cmd.dbt.execute.fetch.rows"):
-                        is_success, output = [
-                            (row[success_column_index], row[stdout_column_index])
-                            for row in result
-                        ][-1]
-                except IndexError:
-                    raise CliError("No data returned from server")
+    with cli_console.spinner() as spinner:
+        spinner.add_task(
+            description=f"Executing 'dbt {escape(sanitize_for_terminal(dbt_command))}'",
+            total=None,
+        )
+        result = run()
 
-            if is_success is True:
-                return MessageResult(output)
-            else:
-                raise CliError(output)
+        metrics = get_cli_context().metrics
+        with metrics.span("cmd.dbt.execute.fetch"):
+            try:
+                with metrics.span("cmd.dbt.execute.fetch.columns"):
+                    columns = [column.name for column in result.description]
+                    success_column_index = columns.index(RESULT_COLUMN_NAME)
+                    stdout_column_index = columns.index(OUTPUT_COLUMN_NAME)
+            except ValueError:
+                raise CliError("Malformed server response")
+            try:
+                with metrics.span("cmd.dbt.execute.fetch.rows"):
+                    is_success, output = [
+                        (row[success_column_index], row[stdout_column_index])
+                        for row in result
+                    ][-1]
+            except IndexError:
+                raise CliError("No data returned from server")
+
+        if is_success is True:
+            return MessageResult(output)
+        else:
+            raise CliError(output)

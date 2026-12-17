@@ -20,14 +20,18 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+import typer
+from click.shell_completion import ShellComplete
 from snowflake.cli._plugins.dbt.constants import (
     OUTPUT_COLUMN_NAME,
     PROFILES_FILENAME,
     RESULT_COLUMN_NAME,
 )
+from snowflake.cli.api.errno import DBT_UNSUPPORTED_COMMAND
 from snowflake.cli.api.exceptions import CliArgumentError
 from snowflake.cli.api.feature_flags import FeatureFlag
 from snowflake.cli.api.secure_path import SecurePath
+from snowflake.connector import ProgrammingError
 
 from tests_common import IS_WINDOWS
 from tests_common.feature_flag_utils import with_feature_flags
@@ -2617,4 +2621,334 @@ class TestDBTExecute:
         assert (
             mock_connect.mocked_ctx.get_query()
             == "EXECUTE DBT PROJECT pipeline_name dbt_version='2.0.0-preview.175' args='run'"
+        )
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # Commands the CLI used to reject locally via its own allow-list.
+            "clean",
+            "clone",
+            "debug",
+            "source",
+            "docs",
+            "init",
+            # A command the CLI has never heard of: proves there is no allow-list
+            # left at all and validation is delegated entirely to the server.
+            "made-up-command",
+        ],
+    )
+    def test_dbt_execute_forwards_any_command_to_server(
+        self, mock_connect, mock_cursor, runner, command
+    ):
+        """
+        What: `snow dbt execute <project> <command>` for commands the CLI does
+            not (and previously refused to) register as its own subcommands.
+        How: Invoke each command through the runner with a mocked connection and
+            read back the SQL that was sent.
+        Expected: Every command is forwarded verbatim as
+            `EXECUTE DBT PROJECT <project> args='<command>'`; the CLI never
+            rejects it locally, leaving validation to EXECUTE DBT PROJECT.
+        """
+        cursor = mock_cursor(
+            rows=[(True, "very detailed logs")],
+            columns=[RESULT_COLUMN_NAME, OUTPUT_COLUMN_NAME],
+        )
+        mock_connect.mocked_ctx.cs = cursor
+
+        result = runner.invoke(["dbt", "execute", "pipeline_name", command])
+
+        assert result.exit_code == 0, result.output
+        assert (
+            mock_connect.mocked_ctx.get_query()
+            == f"EXECUTE DBT PROJECT pipeline_name args='{command}'"
+        )
+
+    def test_dbt_execute_help_does_not_advertise_a_fixed_command_list(self, runner):
+        """
+        What: `snow dbt execute --help`.
+        How: Render the execute group help through the runner.
+        Expected: Help renders (exit 0) and still shows the DBT_COMMAND metavar,
+            but no longer lists individual dbt commands as subcommands, since the
+            set of valid commands is defined by the server rather than the CLI.
+        """
+        result = runner.invoke(["dbt", "execute", "--help"])
+
+        assert result.exit_code == 0, result.output
+        assert "DBT_COMMAND" in result.output
+        # None of the previously hard-coded commands are listed as subcommands.
+        assert "snapshot" not in result.output
+        assert "run-operation" not in result.output
+
+    @pytest.mark.parametrize(
+        "execute_options",
+        [
+            pytest.param([], id="sync"),
+            pytest.param(["--run-async"], id="async"),
+            pytest.param(["--enhanced-exit-codes"], id="enhanced-exit-codes"),
+        ],
+    )
+    def test_dbt_execute_unsupported_command_is_a_usage_error(
+        self, runner, execute_options
+    ):
+        """
+        What: `snow dbt execute <project> <command>` for a command Snowflake rejects.
+        How: Make EXECUTE DBT PROJECT fail with the server's unsupported-command
+            error (513300), with and without --run-async and --enhanced-exit-codes.
+        Expected: Exit code 2, the same as the CLI-side "No such command" error
+            this replaces, with the server's message and a pointer to the
+            supported-commands docs.
+        """
+        with mock.patch(
+            "snowflake.cli._plugins.dbt.commands.DBTManager.execute",
+            side_effect=ProgrammingError(
+                msg="DBT command init is not supported.",
+                errno=DBT_UNSUPPORTED_COMMAND,
+            ),
+        ):
+            result = runner.invoke(
+                ["dbt", "execute", *execute_options, "pipeline_name", "init"]
+            )
+
+        assert result.exit_code == 2, result.output
+        assert "Usage:" in result.output
+        # Rich wraps the error box, so compare with the line breaks removed.
+        output = "".join(line.strip(" |") for line in result.output.splitlines())
+        assert "DBT command init is not supported." in output
+        assert "dbt-projects-on-snowflake-supported-commands" in output
+
+    def test_dbt_execute_unsupported_command_honors_json_format_over_env(
+        self, runner, monkeypatch
+    ):
+        """
+        What: `snow dbt execute --format json <project> <command>` for a command
+            Snowflake rejects, while the configured output format is TABLE.
+        How: Set SNOWFLAKE_CLI_OUTPUT_FORMAT=TABLE, make EXECUTE DBT PROJECT fail
+            with the unsupported-command error (513300), and invoke with
+            --format json.
+        Expected: Exit code 2 and the error printed as a JSON document, not as
+            the table panel. The command-line format wins over the env format.
+        """
+        monkeypatch.setenv("SNOWFLAKE_CLI_OUTPUT_FORMAT", "TABLE")
+        with mock.patch(
+            "snowflake.cli._plugins.dbt.commands.DBTManager.execute",
+            side_effect=ProgrammingError(
+                msg="DBT command init is not supported.",
+                errno=DBT_UNSUPPORTED_COMMAND,
+            ),
+        ):
+            result = runner.invoke(
+                ["dbt", "execute", "--format", "json", "pipeline_name", "init"]
+            )
+
+        assert result.exit_code == 2, result.output
+        payload = json.loads(result.output)
+        assert payload["type"] == "DbtUnsupportedCommandError"
+        assert "DBT command init is not supported." in payload["error"]
+        assert "dbt-projects-on-snowflake-supported-commands" in payload["error"]
+
+    def test_dbt_execute_other_server_errors_are_not_usage_errors(self, runner):
+        """
+        What: `snow dbt execute <project> <command>` when Snowflake fails for a
+            reason other than an unsupported command.
+        How: Make EXECUTE DBT PROJECT fail with an unrelated server error.
+        Expected: The error is reported as before (exit code 1, server message),
+            not turned into a usage error.
+        """
+        with mock.patch(
+            "snowflake.cli._plugins.dbt.commands.DBTManager.execute",
+            side_effect=ProgrammingError(
+                msg="Object 'PIPELINE_NAME' does not exist or not authorized.",
+                errno=2003,
+            ),
+        ):
+            result = runner.invoke(["dbt", "execute", "pipeline_name", "run"])
+
+        assert result.exit_code == 1, result.output
+        assert "does not exist or not authorized" in result.output
+        assert "Usage:" not in result.output
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("[/x]", id="unmatched-closing-tag"),
+            pytest.param("[bold red]x[/]", id="valid-markup"),
+            pytest.param("ab\x1b[31mcd", id="escape-sequence"),
+        ],
+    )
+    def test_dbt_execute_command_with_markup_chars_reaches_the_server(
+        self, mock_connect, mock_cursor, runner, command
+    ):
+        """
+        What: `snow dbt execute <project> <command>` where the command contains
+            Rich markup or a terminal escape sequence.
+        How: Invoke it with a mocked connection and read back the SQL.
+        Expected: The spinner text is escaped, so the command does not crash with
+            a MarkupError, and the token is forwarded to Snowflake unchanged.
+        """
+        mock_connect.mocked_ctx.cs = mock_cursor(
+            rows=[(True, "very detailed logs")],
+            columns=[RESULT_COLUMN_NAME, OUTPUT_COLUMN_NAME],
+        )
+
+        result = runner.invoke(["dbt", "execute", "pipeline_name", command])
+
+        assert result.exit_code == 0, result.output
+        assert (
+            mock_connect.mocked_ctx.get_query()
+            == f"EXECUTE DBT PROJECT pipeline_name args='{command}'"
+        )
+
+    @pytest.mark.parametrize(
+        "command,expected_command_info",
+        [
+            pytest.param("run", "SNOWCLI.DBT.EXECUTE.NAME.RUN", id="known-command"),
+            pytest.param(
+                "run-operation",
+                "SNOWCLI.DBT.EXECUTE.NAME.RUN-OPERATION",
+                id="known-command-with-dash",
+            ),
+            pytest.param(
+                "mysecrettoken",
+                "SNOWCLI.DBT.EXECUTE.NAME.DBT-COMMAND",
+                id="unknown-token",
+            ),
+            pytest.param(
+                "[bold]x", "SNOWCLI.DBT.EXECUTE.NAME.DBT-COMMAND", id="markup-token"
+            ),
+        ],
+    )
+    def test_dbt_execute_only_known_commands_reach_telemetry(
+        self, mock_connect, mock_cursor, runner, command, expected_command_info
+    ):
+        """
+        What: The command name that `snow dbt execute` reports to telemetry and
+            uses for the connector application name.
+        How: Capture command_info() when the command-start telemetry event is
+            logged, which happens before the handler body runs, and also read
+            back the SQL to see which command reached Snowflake.
+        Expected: A known dbt command keeps its own name. Any other token is
+            reported as the generic handler name, yet is still forwarded to
+            Snowflake as typed.
+        """
+        from snowflake.cli._app import telemetry
+
+        mock_connect.mocked_ctx.cs = mock_cursor(
+            rows=[(True, "very detailed logs")],
+            columns=[RESULT_COLUMN_NAME, OUTPUT_COLUMN_NAME],
+        )
+        seen = []
+        with mock.patch(
+            "snowflake.cli._app.telemetry.log_command_usage",
+            side_effect=lambda execution: seen.append(telemetry.command_info()),
+        ):
+            result = runner.invoke(["dbt", "execute", "pipeline_name", command])
+
+        assert result.exit_code == 0, result.output
+        assert seen == [expected_command_info]
+        assert (
+            mock_connect.mocked_ctx.get_query()
+            == f"EXECUTE DBT PROJECT pipeline_name args='{command}'"
+        )
+
+    @pytest.mark.parametrize(
+        "token",
+        [
+            pytest.param("", id="empty"),
+            pytest.param(" ", id="blank"),
+            pytest.param("dbt", id="dbt-prefix"),
+            pytest.param(" run", id="leading-space"),
+        ],
+    )
+    def test_dbt_execute_empty_or_dbt_token_is_not_a_command(
+        self, mock_connect, runner, token
+    ):
+        """
+        What: `snow dbt execute <project> <token>` where the token is empty, blank,
+            the word `dbt`, or padded with whitespace.
+        How: Invoke it with a mocked connection and check the exit code and the SQL.
+        Expected: Exit code 2 with "No such command", and nothing is sent to
+            Snowflake. The backend would otherwise read these as `dbt run`.
+        """
+        result = runner.invoke(["dbt", "execute", "pipeline_name", token])
+
+        assert result.exit_code == 2, result.output
+        assert "No such command" in result.output
+        assert mock_connect.mocked_ctx.get_queries() == []
+
+    def test_dbt_execute_handler_is_not_exposed_as_a_command(self, runner):
+        """
+        What: The internal handler behind `snow dbt execute`.
+        How: Run `snow --structure` and `snow dbt execute --help`.
+        Expected: The handler name appears in neither, since it is hidden and the
+            group no longer lists any subcommands.
+        """
+        structure = runner.invoke(["--structure"])
+        help_result = runner.invoke(["dbt", "execute", "--help"])
+
+        assert structure.exit_code == 0, structure.output
+        assert help_result.exit_code == 0, help_result.output
+        assert "dbt-command" not in structure.output
+        assert "dbt-command" not in help_result.output
+
+    def test_dbt_execute_unsupported_command_with_markup_chars_is_a_usage_error(
+        self, runner
+    ):
+        """
+        What: Snowflake rejecting a command whose text looks like Rich markup.
+        How: Fail EXECUTE DBT PROJECT with the unsupported-command error, with the
+            server message echoing a `[/x]` command.
+        Expected: Exit code 2 and the message is shown, not a MarkupError crash.
+        """
+        with mock.patch(
+            "snowflake.cli._plugins.dbt.commands.DBTManager.execute",
+            side_effect=ProgrammingError(
+                msg="DBT command [/x] is not supported.",
+                errno=DBT_UNSUPPORTED_COMMAND,
+            ),
+        ):
+            result = runner.invoke(["dbt", "execute", "pipeline_name", "[/x]"])
+
+        assert result.exit_code == 2, result.output
+        assert "[/x]" in result.output
+
+    def test_dbt_execute_tab_completion_suggests_dbt_commands(
+        self, app_factory, test_snowcli_config
+    ):
+        """
+        What: Shell tab-completion for the dbt command after the project name.
+        How: Run Click's completion resolver over `snow dbt execute my_project de`.
+        Expected: The known dbt commands starting with `de` are suggested, even
+            though the CLI no longer restricts which commands it accepts.
+        """
+        cli = typer.main.get_command(app_factory.create_or_get_app())
+        completer = ShellComplete(cli, {}, "snow", "_SNOW_COMPLETE")
+
+        completions = completer.get_completions(["dbt", "execute", "my_project"], "de")
+
+        assert [c.value for c in completions] == ["debug", "deps", "deps_compile"]
+
+    def test_dbt_execute_help_flag_is_forwarded_to_dbt(
+        self, mock_connect, mock_cursor, runner
+    ):
+        """
+        What: `snow dbt execute <project> <command> --help`.
+        How: Invoke a command followed by --help with a mocked connection and
+            read back the SQL that was sent.
+        Expected: --help placed after the command is forwarded to dbt as part of
+            args rather than being intercepted by the CLI, so dbt's own help is
+            requested server-side: `EXECUTE DBT PROJECT <project> args='run --help'`.
+        """
+        cursor = mock_cursor(
+            rows=[(True, "very detailed logs")],
+            columns=[RESULT_COLUMN_NAME, OUTPUT_COLUMN_NAME],
+        )
+        mock_connect.mocked_ctx.cs = cursor
+
+        result = runner.invoke(["dbt", "execute", "pipeline_name", "run", "--help"])
+
+        assert result.exit_code == 0, result.output
+        assert (
+            mock_connect.mocked_ctx.get_query()
+            == "EXECUTE DBT PROJECT pipeline_name args='run --help'"
         )

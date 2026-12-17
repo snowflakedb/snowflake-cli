@@ -331,6 +331,14 @@ class UnmetParametersError(UsageError):
         )
 
 
+class DbtUnsupportedCommandError(UsageError):
+    """Raised when EXECUTE DBT PROJECT rejects a dbt command.
+
+    Its own class, not a plain UsageError: the output-format fallback matches
+    the exact class name "UsageError" and would ignore --format.
+    """
+
+
 class NoWarehouseSelectedInSessionError(CliError):
     def __init__(self, msg: str):
         super().__init__(
