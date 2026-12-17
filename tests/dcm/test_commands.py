@@ -6543,6 +6543,7 @@ class TestDCMImport:
                 "MY_DB",
                 "--output-file",
                 str(output_file),
+                "--no-interactive",
             ]
         )
 
@@ -6552,6 +6553,30 @@ class TestDCMImport:
         )
         mock_dcm_manager().import_definitions.assert_not_called()
         assert output_file.read_text(encoding="utf-8") == content
+
+    @mock.patch(
+        "snowflake.cli.api.commands.flags.is_tty_interactive", return_value=False
+    )
+    def test_import_default_non_tty_without_force_fails(
+        self,
+        mock_is_tty,
+        mock_dcm_manager,
+        runner,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        output_file.write_text("DEFINE TABLE EXISTING (ID INT);\n", encoding="utf-8")
+
+        result = runner.invoke(
+            ["dcm", "import", "--scope", "MY_DB", "--output-file", str(output_file)]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "already exists. Use --force to overwrite it." in " ".join(
+            result.output.replace("|", " ").split()
+        )
+        mock_dcm_manager().import_definitions.assert_not_called()
 
     def test_import_overwrites_existing_file_with_force(
         self,
@@ -6584,6 +6609,261 @@ class TestDCMImport:
             encoding="utf-8"
         )
         assert "EXISTING" not in output_file.read_text(encoding="utf-8")
+
+    @mock.patch(
+        "snowflake.cli.api.commands.flags.is_tty_interactive", return_value=True
+    )
+    @mock.patch("snowflake.cli._plugins.dcm.commands.typer.confirm", return_value=True)
+    def test_import_asks_before_overwriting_in_a_terminal(
+        self,
+        mock_confirm,
+        mock_is_tty,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        output_file.write_text("DEFINE TABLE EXISTING (ID INT);\n", encoding="utf-8")
+        mock_dcm_manager().import_definitions.return_value = _import_cursor(
+            mock_cursor, _import_response()
+        )
+
+        result = runner.invoke(
+            ["dcm", "import", "--scope", "MY_DB", "--output-file", str(output_file)]
+        )
+
+        assert result.exit_code == 0, result.output
+        mock_confirm.assert_called_once()
+        assert "already exists. Overwrite it?" in mock_confirm.call_args.args[0]
+        assert "EXISTING" not in output_file.read_text(encoding="utf-8")
+
+    @mock.patch(
+        "snowflake.cli.api.commands.flags.is_tty_interactive", return_value=True
+    )
+    @mock.patch("snowflake.cli._plugins.dcm.commands.typer.confirm", return_value=False)
+    def test_import_declined_overwrite_changes_nothing(
+        self,
+        mock_confirm,
+        mock_is_tty,
+        mock_dcm_manager,
+        runner,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        output_file.write_text("DEFINE TABLE EXISTING (ID INT);\n", encoding="utf-8")
+
+        result = runner.invoke(
+            ["dcm", "import", "--scope", "MY_DB", "--output-file", str(output_file)]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert result.output.strip() == "Aborted."
+        mock_dcm_manager().import_definitions.assert_not_called()
+        assert output_file.read_text(encoding="utf-8") == (
+            "DEFINE TABLE EXISTING (ID INT);\n"
+        )
+
+    def test_import_fails_when_nothing_is_imported(
+        self,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        mock_dcm_manager().import_definitions.return_value = _import_cursor(
+            mock_cursor,
+            {
+                "format_version": 1,
+                "summary": {"migrated": 0, "failed": 1},
+                "objects": [
+                    {
+                        "type": "TABLE",
+                        "name": "MY_DB.PUBLIC.TYPO",
+                        "status": "NOT_VISIBLE",
+                    }
+                ],
+            },
+        )
+
+        result = runner.invoke(
+            [
+                "dcm",
+                "import",
+                "--object",
+                "TABLE:MY_DB.PUBLIC.TYPO",
+                "-o",
+                str(output_file),
+            ]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "0 imported, 1 not visible out of 1 total." in result.output
+        assert "Nothing was written to" in result.output
+        assert not output_file.exists()
+
+    def test_import_fails_when_a_scope_database_is_not_visible(
+        self,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        mock_dcm_manager().import_definitions.return_value = _import_cursor(
+            mock_cursor,
+            {
+                "format_version": 1,
+                "summary": {"migrated": 1, "failed": 1},
+                "objects": [
+                    {
+                        "type": "DATABASE",
+                        "name": "IMPORT_DEMI",
+                        "status": "NOT_VISIBLE",
+                        "message": "IMPORT_DEMI doesn't exist or isn't visible to"
+                        " the caller.",
+                    },
+                    {
+                        "type": "VIEW",
+                        "name": "IMPORT_DEMO.RAW.ORDERS_V",
+                        "status": "SUCCESS",
+                        "definition": "DEFINE VIEW IMPORT_DEMO.RAW.ORDERS_V AS SELECT 1;",
+                    },
+                ],
+            },
+        )
+
+        result = runner.invoke(
+            [
+                "dcm",
+                "import",
+                "--scope",
+                "IMPORT_DEMO,type=VIEW",
+                "--scope",
+                "IMPORT_DEMI",
+                "-o",
+                str(output_file),
+            ]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "1 imported, 1 not visible out of 2 total." in result.output
+        assert output_file.read_text(encoding="utf-8") == (
+            "DEFINE VIEW IMPORT_DEMO.RAW.ORDERS_V AS SELECT 1;\n"
+        )
+
+    def test_import_succeeds_when_a_scope_has_nothing_to_import(
+        self,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        mock_dcm_manager().import_definitions.return_value = _import_cursor(
+            mock_cursor,
+            {
+                "format_version": 1,
+                "summary": {"migrated": 0, "failed": 0},
+                "objects": [],
+            },
+        )
+
+        result = runner.invoke(
+            [
+                "dcm",
+                "import",
+                "--scope",
+                "IMPORT_DEMO.EMPTY,type=TABLE",
+                "-o",
+                str(output_file),
+            ]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "No objects found matching the selection." in result.output
+        assert "Nothing was written to" in result.output
+        assert not output_file.exists()
+
+    def test_import_with_a_scope_succeeds_when_every_listed_object_is_imported(
+        self,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        mock_dcm_manager().import_definitions.return_value = _import_cursor(
+            mock_cursor, _import_response()
+        )
+
+        result = runner.invoke(
+            [
+                "dcm",
+                "import",
+                "--scope",
+                "MY_DB.PUBLIC",
+                "--object",
+                "TABLE:my_db.public.customers",
+                "-o",
+                str(output_file),
+            ]
+        )
+
+        # The scope's NOT_SUPPORTED view does not fail the import: only the
+        # listed objects have to be imported.
+        assert result.exit_code == 0, result.output
+        assert "2 imported, 1 not supported out of 3 total." in result.output
+
+    def test_import_with_a_scope_fails_when_a_listed_object_is_not_imported(
+        self,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        response = _import_response()
+        response["objects"].append(
+            {
+                "type": "TABLE",
+                "name": "MY_DB.PUBLIC.TYPO",
+                "status": "NOT_VISIBLE",
+                "message": "MY_DB.PUBLIC.TYPO doesn't exist or isn't visible to the caller.",
+            }
+        )
+        mock_dcm_manager().import_definitions.return_value = _import_cursor(
+            mock_cursor, response
+        )
+
+        result = runner.invoke(
+            [
+                "dcm",
+                "import",
+                "--scope",
+                "MY_DB.PUBLIC",
+                "--object",
+                "TABLE:MY_DB.PUBLIC.TYPO",
+                "-o",
+                str(output_file),
+            ]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "2 imported, 1 not supported, 1 not visible out of 4 total." in (
+            result.output
+        )
+        assert "DEFINE TABLE MY_DB.PUBLIC.CUSTOMERS" in output_file.read_text(
+            encoding="utf-8"
+        )
 
     @pytest.mark.parametrize(
         "scopes,error,expected_message",

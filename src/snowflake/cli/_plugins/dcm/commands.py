@@ -82,9 +82,7 @@ from snowflake.cli._plugins.dcm.reporters import (
     TestReporter,
     UnitTestReporter,
 )
-from snowflake.cli._plugins.dcm.reporters.import_definitions import (
-    ensure_writable_output_file,
-)
+from snowflake.cli._plugins.dcm.reporters.import_definitions import output_file_exists
 from snowflake.cli._plugins.dcm.utils import (
     RAW_ANALYZE_COMMAND_NAME,
     announce_rendered_definitions,
@@ -2968,13 +2966,16 @@ def import_definitions(
         show_default=False,
     ),
     force: bool = ForceOption,
+    interactive: bool = InteractiveOption,
     **options,
 ):
     """
     Imports existing Snowflake objects as DCM DEFINE statements into a local SQL file.
     """
     selection = build_selection(scopes=scopes, objects=objects)
-    ensure_writable_output_file(output_file, force=force)
+    overwrite = _confirm_import_overwrite(
+        output_file, force=force, interactive=interactive
+    )
 
     progress = MultiStepProgress([IMPORT])
     with progress_session(progress):
@@ -2986,8 +2987,24 @@ def import_definitions(
 
     reporter = ImportReporter(
         output_file=output_file,
-        overwrite=force,
+        overwrite=overwrite,
         listed_objects=selection.objects,
         scopes=selection.scopes,
     )
     return reporter.process(result)
+
+
+def _confirm_import_overwrite(
+    output_file: SecurePath, force: bool, interactive: bool
+) -> bool:
+    """Whether the import may replace the output file, asking first when it exists."""
+    if not output_file_exists(output_file):
+        return force
+    if force:
+        return True
+    existing = f"Output file '{output_file.path}' already exists."
+    if not interactive:
+        raise CliError(f"{existing} Use --force to overwrite it.")
+    if not typer.confirm(f"{existing} Overwrite it?", default=False):
+        raise typer.Abort()
+    return True

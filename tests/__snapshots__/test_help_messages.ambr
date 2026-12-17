@@ -9916,30 +9916,53 @@
    file.                                                                          
                                                                                   
   +- Options --------------------------------------------------------------------+
-  | *  --output-file  -o      PATH  Local file path where generated DCM          |
-  |                                 definitions will be written.                 |
-  |                                 [required]                                   |
-  |    --scope                TEXT  Database or schema to import, as             |
-  |                                 DATABASE[.SCHEMA], followed by ,type=TYPE    |
-  |                                 for each type to import from it; without a   |
-  |                                 type, every type is imported (for example,   |
-  |                                 MY_DB, MY_DB.PUBLIC, or                      |
-  |                                 MY_DB.PUBLIC,type=VIEW). Type names are not  |
-  |                                 case-sensitive. Repeat the flag to import    |
-  |                                 more, and combine it with --object.          |
-  |    --object               TEXT  Object to import, as TYPE:NAME with a fully  |
-  |                                 qualified name; procedures and functions     |
-  |                                 also list their argument types (for example, |
-  |                                 TABLE:MY_DB.PUBLIC.ORDERS or                 |
-  |                                 PROCEDURE:DB.S.P(NUMBER)). Repeat the flag   |
-  |                                 to import more, and combine it with --scope. |
-  |    --force                      When enabled, this option causes the command |
-  |                                 to implicitly approve any prompts that       |
-  |                                 arise. You should enable this option if      |
-  |                                 interactive mode is not specified and if you |
-  |                                 want perform potentially destructive         |
-  |                                 actions. Defaults to unset.                  |
-  |    --help         -h            Show this message and exit.                  |
+  | *  --output-file  -o                      PATH  Local file path where        |
+  |                                                 generated DCM definitions    |
+  |                                                 will be written.             |
+  |                                                 [required]                   |
+  |    --scope                                TEXT  Database or schema to        |
+  |                                                 import, as                   |
+  |                                                 DATABASE[.SCHEMA], followed  |
+  |                                                 by ,type=TYPE for each type  |
+  |                                                 to import from it; without a |
+  |                                                 type, every type is imported |
+  |                                                 (for example, MY_DB,         |
+  |                                                 MY_DB.PUBLIC, or             |
+  |                                                 MY_DB.PUBLIC,type=VIEW).     |
+  |                                                 Type names are not           |
+  |                                                 case-sensitive. Repeat the   |
+  |                                                 flag to import more, and     |
+  |                                                 combine it with --object.    |
+  |    --object                               TEXT  Object to import, as         |
+  |                                                 TYPE:NAME with a fully       |
+  |                                                 qualified name; procedures   |
+  |                                                 and functions also list      |
+  |                                                 their argument types (for    |
+  |                                                 example,                     |
+  |                                                 TABLE:MY_DB.PUBLIC.ORDERS or |
+  |                                                 PROCEDURE:DB.S.P(NUMBER)).   |
+  |                                                 Repeat the flag to import    |
+  |                                                 more, and combine it with    |
+  |                                                 --scope.                     |
+  |    --force                                      When enabled, this option    |
+  |                                                 causes the command to        |
+  |                                                 implicitly approve any       |
+  |                                                 prompts that arise. You      |
+  |                                                 should enable this option if |
+  |                                                 interactive mode is not      |
+  |                                                 specified and if you want    |
+  |                                                 perform potentially          |
+  |                                                 destructive actions.         |
+  |                                                 Defaults to unset.           |
+  |    --interactive      --no-interactive          When enabled, this option    |
+  |                                                 displays prompts even if the |
+  |                                                 standard input and output    |
+  |                                                 are not terminal devices.    |
+  |                                                 Defaults to True in an       |
+  |                                                 interactive shell            |
+  |                                                 environment, and False       |
+  |                                                 otherwise.                   |
+  |    --help         -h                            Show this message and exit.  |
   +------------------------------------------------------------------------------+
   +- Global and connection options ----------------------------------------------+
   | Connection options: --connection, --host, --port, --protocol, --account,     |
