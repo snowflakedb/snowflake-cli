@@ -325,6 +325,7 @@ class DBTManager(SqlExecutionMixin):
         env_file_path: Optional[SecurePath] = None,
         exclude: Sequence[str] | None = None,
         exclude_gitignore: bool = False,
+        exclude_dbtignore: bool = False,
     ) -> SnowflakeCursor:
         metrics = get_cli_context().metrics
 
@@ -365,6 +366,7 @@ class DBTManager(SqlExecutionMixin):
                 exclude=exclude,
                 exclude_gitignore=exclude_gitignore,
                 protected=protected,
+                exclude_dbtignore=exclude_dbtignore,
             )
 
             self._validate_profiles(profiles_path, profile, attrs.default_target)

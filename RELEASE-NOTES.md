@@ -20,12 +20,13 @@
 
 ## New additions
 * `snow stage remove` can remove files from the user stage (`@~`).
+* Added the `--exclude-dbtignore` option to `snow dbt deploy`, which leaves files matched by the project-root `.dbtignore` out of the upload, so the dbt project object does not store files dbt never reads. It uses the same rules as `--exclude-gitignore`, including `!` negation, and the `.dbtignore` file itself is still uploaded. When it is combined with `--exclude` or `--exclude-gitignore`, a path is excluded if any of them excludes it.
 
 ## Fixes and improvements
 * `snow stage execute` and `snow git execute` run Python files with a temporary Python stored procedure created on the Snowflake side, instead of registering one through a client-side Snowpark session. Executing Python files no longer depends on the Python version or the Snowpark package installed locally, and the procedure uses Python 3.11 on the server. Scripts run with `__name__ == "__main__"`, so code under `if __name__ == "__main__":` now runs. A package listed in `requirements.txt` that is not available in the Snowflake Anaconda channel is now reported as an error of each Python file, respecting `--on-error`, instead of aborting the command before any file runs.
 * Added support for Python 3.14.
 * `snow dbt execute` lets Snowflake decide which dbt commands it accepts, instead of checking against a list kept in the CLI. A command Snowflake doesn't support still fails as a usage error with exit code 2, but the CLI now needs a connection to find that out.
-* `snow dbt deploy` uploads a project-root `.dbtignore` file so the server-side dbt parse can apply it, including `!` negation. Other files and folders whose names start with a dot are still not uploaded. Pass `--exclude .dbtignore` to leave the file out of the upload.
+* `snow dbt deploy` uploads a project-root `.dbtignore` file so the server-side dbt parse can apply it, including `!` negation. Other files and folders whose names start with a dot are still not uploaded. Pass `--exclude .dbtignore` to leave the file out of the upload. A `.gitignore` rule applied with `--exclude-gitignore` does not remove it.
 
 
 # v3.36.0

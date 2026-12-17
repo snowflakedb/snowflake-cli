@@ -566,6 +566,165 @@ class TestExcludeGitignore:
             (parent / ".gitignore").unlink()
 
 
+class TestExcludeDbtignore:
+    """``--exclude-dbtignore`` keeps files listed in the project-root ``.dbtignore``
+    out of the upload. It uses the same rules as ``--exclude-gitignore``, and the
+    ``.dbtignore`` file itself is still uploaded.
+    """
+
+    def test_negation_re_includes_a_file(self, project, deploy, uploads, capsys):
+        # snowflake-cli#3185: b.sql must not reach the dbt project object.
+        for rel in (
+            "models/keep/a.sql",
+            "models/ignored/b.sql",
+            "models/ignored/c.sql",
+        ):
+            _write(project, rel)
+        contents = "models/ignored/*\n!models/ignored/c.sql\n"
+        (project / DBTIGNORE_FILENAME).write_text(contents)
+        uploaded = deploy(project, exclude_dbtignore=True)
+        assert uploaded == BASE_FILES | {
+            "models/keep/a.sql",
+            "models/ignored/c.sql",
+            DBTIGNORE_FILENAME,
+        }
+        assert uploads[DBTIGNORE_FILENAME] == contents
+        assert "Excluded 1 file" in capsys.readouterr().out
+
+    def test_negation_cannot_re_include_inside_an_excluded_folder(
+        self, project, deploy
+    ):
+        (project / DBTIGNORE_FILENAME).write_text("docs/\n!docs/index.md\n")
+        uploaded = deploy(project, exclude_dbtignore=True)
+        assert uploaded == BASE_FILES - {"docs/index.md", "docs/img/logo.png"} | {
+            DBTIGNORE_FILENAME
+        }
+
+    def test_union_with_gitignore(self, project, deploy, capsys):
+        # A "!" rule in one ignore file never re-includes what the other excludes.
+        (project / ".gitignore").write_text("docs/\ntarget/\n!models/scratch.sql\n")
+        (project / DBTIGNORE_FILENAME).write_text(
+            "logs/\nmodels/scratch.sql\n!docs/index.md\n"
+        )
+        uploaded = deploy(project, exclude_gitignore=True, exclude_dbtignore=True)
+        assert uploaded == BASE_FILES - {
+            "docs/index.md",
+            "docs/img/logo.png",
+            "target/manifest.json",
+            "logs/dbt.log",
+            "models/scratch.sql",
+        } | {DBTIGNORE_FILENAME}
+        assert "Excluded 5 files" in capsys.readouterr().out
+
+    def test_combined_with_explicit_exclude_and_gitignore(
+        self, project, deploy, capsys
+    ):
+        (project / ".gitignore").write_text("target/\n")
+        (project / DBTIGNORE_FILENAME).write_text("logs/\n!docs/\n")
+        uploaded = deploy(
+            project, exclude=["docs"], exclude_gitignore=True, exclude_dbtignore=True
+        )
+        # A .dbtignore negation never re-includes an explicit --exclude.
+        assert uploaded == BASE_FILES - {
+            "docs/index.md",
+            "docs/img/logo.png",
+            "target/manifest.json",
+            "logs/dbt.log",
+        } | {DBTIGNORE_FILENAME}
+        assert "Excluded 4 files" in capsys.readouterr().out
+
+    def test_explicit_exclude_of_dbtignore_still_applies_its_rules(
+        self, project, deploy, uploads, capsys
+    ):
+        (project / DBTIGNORE_FILENAME).write_text("docs/\n")
+        uploaded = deploy(project, exclude=[DBTIGNORE_FILENAME], exclude_dbtignore=True)
+        assert uploaded == BASE_FILES - {"docs/index.md", "docs/img/logo.png"}
+        assert DBTIGNORE_FILENAME not in uploads.file_puts
+        assert "Excluded 3 files" in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        "gitignore,dbtignore,source",
+        [
+            (".*\n", "docs/\n", ".gitignore"),
+            (None, ".dbtignore\ndocs/\n", DBTIGNORE_FILENAME),
+            (None, ".*\ndocs/\n", DBTIGNORE_FILENAME),
+        ],
+    )
+    def test_ignore_rules_never_remove_dbtignore(
+        self, project, deploy, uploads, capsys, gitignore, dbtignore, source
+    ):
+        if gitignore is not None:
+            (project / ".gitignore").write_text(gitignore)
+        (project / DBTIGNORE_FILENAME).write_text(dbtignore)
+        uploaded = deploy(
+            project, exclude_gitignore=gitignore is not None, exclude_dbtignore=True
+        )
+        assert DBTIGNORE_FILENAME in uploaded
+        assert uploads[DBTIGNORE_FILENAME] == dbtignore
+        assert "docs/index.md" not in uploaded
+        out = capsys.readouterr().out
+        assert f".dbtignore matches a {source} rule but was uploaded anyway" in out
+
+    def test_gitignore_alone_keeps_dbtignore(self, project, deploy, capsys):
+        (project / ".gitignore").write_text(".dbtignore\ntarget/\n")
+        (project / DBTIGNORE_FILENAME).write_text("docs/\n")
+        uploaded = deploy(project, exclude_gitignore=True)
+        # Without --exclude-dbtignore its rules are left to the server-side parse.
+        assert uploaded == BASE_FILES - {"target/manifest.json"} | {DBTIGNORE_FILENAME}
+        assert ".dbtignore matches a .gitignore rule" in capsys.readouterr().out
+
+    def test_required_files_are_still_uploaded(self, project, deploy, capsys):
+        (project / DBTIGNORE_FILENAME).write_text("*.yml\n")
+        uploaded = deploy(project, exclude_dbtignore=True)
+        assert {"dbt_project.yml", PROFILES_FILENAME, DBTIGNORE_FILENAME} <= uploaded
+        # Only the root files are required, not every dbt_project.yml.
+        assert "integration_tests/dbt_project.yml" not in uploaded
+        out = capsys.readouterr().out
+        assert "profiles.yml matches a .dbtignore rule" in out
+        assert "dbt_project.yml matches a .dbtignore rule" in out
+
+    def test_source_env_yml_is_not_uploaded(self, project, deploy):
+        (project / ENV_FILENAME).write_text("env_config: {}\n")
+        (project / DBTIGNORE_FILENAME).write_text("env.yml\n")
+        assert ENV_FILENAME not in deploy(project, exclude_dbtignore=True)
+
+    def test_env_file_dir_injection_survives(
+        self, project, deploy, env_yml_dir, uploads, capsys
+    ):
+        (project / DBTIGNORE_FILENAME).write_text("env.yml\n")
+        deploy(project, env_dir=env_yml_dir, exclude_dbtignore=True)
+        assert uploads[ENV_FILENAME] == (env_yml_dir / ENV_FILENAME).read_text()
+        assert "matches a .dbtignore rule" not in capsys.readouterr().out
+
+    def test_missing_dbtignore_warns_and_uploads_everything(
+        self, project, deploy, capsys
+    ):
+        assert deploy(project, exclude_dbtignore=True) == BASE_FILES
+        assert "no .dbtignore was found" in capsys.readouterr().out
+
+    def test_dbtignore_that_is_a_directory_is_an_error(self, project, deploy, uploads):
+        (project / DBTIGNORE_FILENAME).mkdir()
+        with pytest.raises(CliError, match="is not a file"):
+            deploy(project, exclude_dbtignore=True)
+        assert uploads == {}
+
+    def test_nested_dbtignore_files_are_not_read(self, project, deploy):
+        (project / DBTIGNORE_FILENAME).write_text("target/\n")
+        (project / "models" / DBTIGNORE_FILENAME).write_text("*.sql\n")
+        uploaded = deploy(project, exclude_dbtignore=True)
+        assert "models/a.sql" in uploaded
+        assert "target/manifest.json" not in uploaded
+
+    def test_excludes_never_reports_dbtignore(self, tmp_path):
+        exclusions = DeployExclusions(
+            source_root=tmp_path,
+            dbtignore=GitignoreMatcher(parse_gitignore(".dbtignore\nenv.yml\n")),
+        )
+        assert exclusions.active
+        assert exclusions.excludes(ENV_FILENAME)
+        assert not exclusions.excludes(DBTIGNORE_FILENAME)
+
+
 class TestRequiredFilesAndInjectedFiles:
     def test_gitignored_profiles_file_is_still_uploaded(self, project, deploy, capsys):
         (project / ".gitignore").write_text("profiles.yml\ntarget/\n")
@@ -977,6 +1136,33 @@ class TestDeployCommandOptions:
         kwargs = mock_deploy.call_args.kwargs
         assert kwargs["exclude"] == []
         assert kwargs["exclude_gitignore"] is False
+        assert kwargs["exclude_dbtignore"] is False
+
+    def test_exclude_dbtignore_flag(self, runner, project, mock_deploy):
+        result = runner.invoke(
+            [
+                "dbt",
+                "deploy",
+                "pipe",
+                f"--source={project}",
+                "--exclude-dbtignore",
+                "--exclude-gitignore",
+                "--exclude",
+                "docs",
+            ]
+        )
+        assert result.exit_code == 0, result.output
+        kwargs = mock_deploy.call_args.kwargs
+        assert kwargs["exclude_dbtignore"] is True
+        assert kwargs["exclude_gitignore"] is True
+        assert kwargs["exclude"] == ["docs"]
+
+    def test_exclude_dbtignore_takes_no_value(self, runner, project, mock_deploy):
+        result = runner.invoke(
+            ["dbt", "deploy", "pipe", f"--source={project}", "--exclude-dbtignore=true"]
+        )
+        assert result.exit_code == 2
+        mock_deploy.assert_not_called()
 
     def test_repeated_exclude_and_gitignore_flag(self, runner, project, mock_deploy):
         result = runner.invoke(

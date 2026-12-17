@@ -537,12 +537,18 @@ def _github_actions_git_metadata() -> tuple[
                 code(".env"),
                 ", and ",
                 code(".venv"),
-                ". To leave out other files, use ",
+                ". The one exception is a ",
+                code(".dbtignore"),
+                " file in the project root, which is uploaded so that dbt applies "
+                "it when it parses the deployed project. To leave out other files, "
+                "use ",
                 code("--exclude"),
                 ", ",
                 code("--exclude-gitignore"),
-                ", or both. When files are excluded, the command output shows how "
-                "many. These rules apply:",
+                ", ",
+                code("--exclude-dbtignore"),
+                ", or any combination. When files are excluded, the command output "
+                "shows how many. These rules apply:",
             ),
             bullet_list(
                 bullet(
@@ -602,17 +608,54 @@ def _github_actions_git_metadata() -> tuple[
                     "gitignore filtering.",
                 ),
                 bullet(
-                    "When you combine the two options, an ",
-                    code("--exclude"),
-                    " path stays excluded even if a ",
+                    code("--exclude-dbtignore"),
+                    " applies the ",
+                    code(".dbtignore"),
+                    " file in the project root with the same rules, so the files "
+                    "it lists are not uploaded at all and the dbt project object "
+                    "stays smaller. Without this option, those files are uploaded "
+                    "and dbt skips them when it parses the project. Use this "
+                    "option instead of ",
+                    code("--exclude-gitignore"),
+                    " when ",
                     code(".gitignore"),
-                    " negation rule would include it again.",
+                    " lists folders such as ",
+                    code("dbt_packages"),
+                    " or ",
+                    code("target"),
+                    " that you want in the deployed project. Only the project-root ",
+                    code(".dbtignore"),
+                    " is read. If it is missing, the command prints a warning and "
+                    "deploys without dbtignore filtering.",
+                ),
+                bullet(
+                    "When you combine options, a path is excluded if any of them "
+                    "excludes it. A ",
+                    code("!"),
+                    " negation rule only includes again a path that an earlier rule "
+                    "in the same file excluded. It cannot include again a path that ",
+                    code("--exclude"),
+                    " or the other ignore file excludes.",
+                ),
+                bullet(
+                    "The ",
+                    code(".dbtignore"),
+                    " file itself is always uploaded, even if a ",
+                    code(".gitignore"),
+                    " or ",
+                    code(".dbtignore"),
+                    " rule matches it, in which case the command prints a warning. "
+                    "To leave it out, pass ",
+                    code("--exclude .dbtignore"),
+                    ".",
                 ),
                 bullet(
                     code("dbt_project.yml"),
                     " and the profiles file that the deploy uses are always uploaded. "
                     "A ",
                     code(".gitignore"),
+                    " or ",
+                    code(".dbtignore"),
                     " rule never removes them. If one of them comes from ",
                     code("--source"),
                     " and matches a rule, the command prints a warning. Passing one "
@@ -623,8 +666,8 @@ def _github_actions_git_metadata() -> tuple[
                 bullet(
                     "A source ",
                     code("env.yml"),
-                    " file that you exclude with either option is not uploaded or "
-                    "validated. An ",
+                    " file that you exclude with any of these options is not uploaded "
+                    "or validated. An ",
                     code("env.yml"),
                     " file from ",
                     code("--env-file-dir"),
@@ -805,6 +848,18 @@ def _github_actions_git_metadata() -> tuple[
                 ),
                 command="snow dbt deploy jaffle_shop --exclude-gitignore --exclude docs",
             ),
+            Example(
+                description=plain_text(
+                    "Deploy a project named ",
+                    code("jaffle_shop"),
+                    " and leave out the files that the project-root ",
+                    code(".dbtignore"),
+                    " file matches. The ",
+                    code(".dbtignore"),
+                    " file itself is still uploaded:",
+                ),
+                command="snow dbt deploy jaffle_shop --exclude-dbtignore",
+            ),
         ),
     ),
 )
@@ -852,7 +907,17 @@ def deploy_dbt(
         help="Leave out files matched by the .gitignore file in the project root. "
         "Only the project-root .gitignore is read. dbt_project.yml and the "
         "profiles file used for the deploy are always uploaded. Can be combined "
-        "with --exclude.",
+        "with --exclude and --exclude-dbtignore.",
+    ),
+    exclude_dbtignore: bool = typer.Option(
+        False,
+        "--exclude-dbtignore",
+        show_default=False,
+        help="Leave out files matched by the .dbtignore file in the project root, "
+        "so they are not uploaded at all. Only the project-root .dbtignore is "
+        "read. The .dbtignore file itself, dbt_project.yml, and the profiles "
+        "file used for the deploy are always uploaded. Can be combined with "
+        "--exclude and --exclude-gitignore.",
     ),
     force: Optional[bool] = typer.Option(
         False,
@@ -992,6 +1057,7 @@ def deploy_dbt(
             attrs=attrs,
             exclude=exclude,
             exclude_gitignore=exclude_gitignore,
+            exclude_dbtignore=exclude_dbtignore,
         )
     )
 

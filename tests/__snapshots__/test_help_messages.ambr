@@ -5135,7 +5135,26 @@
   |                                                         used for the deploy  |
   |                                                         are always uploaded. |
   |                                                         Can be combined with |
-  |                                                         --exclude.           |
+  |                                                         --exclude and        |
+  |                                                         --exclude-dbtignore. |
+  | --exclude-dbtignore                                     Leave out files      |
+  |                                                         matched by the       |
+  |                                                         .dbtignore file in   |
+  |                                                         the project root, so |
+  |                                                         they are not         |
+  |                                                         uploaded at all.     |
+  |                                                         Only the             |
+  |                                                         project-root         |
+  |                                                         .dbtignore is read.  |
+  |                                                         The .dbtignore file  |
+  |                                                         itself,              |
+  |                                                         dbt_project.yml, and |
+  |                                                         the profiles file    |
+  |                                                         used for the deploy  |
+  |                                                         are always uploaded. |
+  |                                                         Can be combined with |
+  |                                                         --exclude and        |
+  |                                                         --exclude-gitignore. |
   | --force                   --no-force                    Recreates the dbt    |
   |                                                         project object with  |
   |                                                         CREATE OR REPLACE    |
@@ -5293,9 +5312,12 @@
   |   /user-guide/data-engineering/dbt-projects-on-snowflake-schema-customizati… |
   |                                                                              |
   | The command uploads every file and folder under --source except names that   |
-  | start with a dot, such as .git, .env, and .venv. To leave out other files,   |
-  | use --exclude, --exclude-gitignore, or both. When files are excluded, the    |
-  | command output shows how many. These rules apply:                            |
+  | start with a dot, such as .git, .env, and .venv. The one exception is a      |
+  | .dbtignore file in the project root, which is uploaded so that dbt applies   |
+  | it when it parses the deployed project. To leave out other files, use        |
+  | --exclude, --exclude-gitignore, --exclude-dbtignore, or any combination.     |
+  | When files are excluded, the command output shows how many. These rules      |
+  | apply:                                                                       |
   |                                                                              |
   | • --exclude takes a folder or file path relative to the project root         |
   |   (--source), not to the current directory. Pass --exclude once for each     |
@@ -5314,15 +5336,29 @@
   |   files, .git/info/exclude, and the global git excludes file are not         |
   |   applied. If the project root has no .gitignore file, the command prints a  |
   |   warning and deploys without gitignore filtering.                           |
-  | • When you combine the two options, an --exclude path stays excluded even if |
-  |   a .gitignore negation rule would include it again.                         |
+  | • --exclude-dbtignore applies the .dbtignore file in the project root with   |
+  |   the same rules, so the files it lists are not uploaded at all and the dbt  |
+  |   project object stays smaller. Without this option, those files are         |
+  |   uploaded and dbt skips them when it parses the project. Use this option    |
+  |   instead of --exclude-gitignore when .gitignore lists folders such as       |
+  |   dbt_packages or target that you want in the deployed project. Only the     |
+  |   project-root .dbtignore is read. If it is missing, the command prints a    |
+  |   warning and deploys without dbtignore filtering.                           |
+  | • When you combine options, a path is excluded if any of them excludes it. A |
+  |   ! negation rule only includes again a path that an earlier rule in the     |
+  |   same file excluded. It cannot include again a path that --exclude or the   |
+  |   other ignore file excludes.                                                |
+  | • The .dbtignore file itself is always uploaded, even if a .gitignore or     |
+  |   .dbtignore rule matches it, in which case the command prints a warning. To |
+  |   leave it out, pass --exclude .dbtignore.                                   |
   | • dbt_project.yml and the profiles file that the deploy uses are always      |
-  |   uploaded. A .gitignore rule never removes them. If one of them comes from  |
-  |   --source and matches a rule, the command prints a warning. Passing one of  |
-  |   them to --exclude is an error.                                             |
-  | • A source env.yml file that you exclude with either option is not uploaded  |
-  |   or validated. An env.yml file from --env-file-dir is always uploaded, and  |
-  |   passing env.yml to --exclude together with --env-file-dir is an error.     |
+  |   uploaded. A .gitignore or .dbtignore rule never removes them. If one of    |
+  |   them comes from --source and matches a rule, the command prints a warning. |
+  |   Passing one of them to --exclude is an error.                              |
+  | • A source env.yml file that you exclude with any of these options is not    |
+  |   uploaded or validated. An env.yml file from --env-file-dir is always       |
+  |   uploaded, and passing env.yml to --exclude together with --env-file-dir is |
+  |   an error.                                                                  |
   | • The command fails before it uploads anything if an --exclude value is      |
   |   empty, points to the project root, or points outside the project, such as  |
   |   ../shared. Passing --exclude .gitignore is also an error. Use              |
@@ -5392,6 +5428,11 @@
   | Deploy a project named jaffle_shop, leave out the files that the             |
   | project-root .gitignore file matches, and also leave out the docs folder:    |
   | snow dbt deploy jaffle_shop --exclude-gitignore --exclude docs               |
+  |                                                                              |
+  | Deploy a project named jaffle_shop and leave out the files that the          |
+  | project-root .dbtignore file matches. The .dbtignore file itself is still    |
+  | uploaded:                                                                    |
+  | snow dbt deploy jaffle_shop --exclude-dbtignore                              |
   +------------------------------------------------------------------------------+
   +- Related topics -------------------------------------------------------------+
   | • https://docs.snowflake.com/en/developer-guide/snowflake-cli/index          |
