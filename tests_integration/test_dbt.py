@@ -788,6 +788,59 @@ def test_deploy_with_exclude(
 
 
 @pytest.mark.integration
+def test_deploy_with_exclude_dbtignore(
+    runner,
+    snowflake_session,
+    test_database,
+    project_directory,
+):
+    with project_directory("dbt_project") as root_dir:
+        name = f"dbt_exclude_dbtignore_{int(datetime.datetime.now().timestamp())}"
+        _setup_dbt_profile(root_dir, snowflake_session)
+        extra_files = {
+            "models/ignored/b.sql": "select 1 as id",
+            "models/ignored/c.sql": "select 1 as id",
+            "models/whole_dir/d.sql": "select 1 as id",
+            "models/whole_dir/e.sql": "select 1 as id",
+        }
+        for rel, content in extra_files.items():
+            (root_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root_dir / rel).write_text(content)
+        (root_dir / ".dbtignore").write_text(
+            "models/ignored/*\n!models/ignored/c.sql\n"
+            # A file cannot be re-included once its folder is excluded.
+            "models/whole_dir/\n!models/whole_dir/e.sql\n"
+        )
+
+        result = runner.invoke_with_connection(
+            ["dbt", "deploy", name, "--exclude-dbtignore"]
+        )
+        assert result.exit_code == 0, result.output
+        assert "Excluded 3 files" in result.output
+
+        deployed = _list_live_files(runner, name, snowflake_session)
+        assert {
+            "dbt_project.yml",
+            PROFILES_FILENAME,
+            ".dbtignore",
+            "models/example/my_first_dbt_model.sql",
+            "models/example/my_second_dbt_model.sql",
+            "models/ignored/c.sql",
+        } <= deployed
+        for rel in extra_files.keys() - {"models/ignored/c.sql"}:
+            assert rel not in deployed, rel
+
+        result = runner.invoke_passthrough_with_connection(
+            args=["dbt", "execute"],
+            passthrough_args=[name, "run"],
+        )
+        assert result.exit_code == 0, result.output
+        assert "Found 3 models" in result.output
+        assert "PASS=3" in result.output and "ERROR=0" in result.output
+        assert "TOTAL=3" in result.output
+
+
+@pytest.mark.integration
 def test_execute_with_target(
     runner,
     snowflake_session,

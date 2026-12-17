@@ -12,11 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""File exclusion for ``snow dbt deploy`` (``--exclude`` / ``--exclude-gitignore``).
+"""File exclusion for ``snow dbt deploy`` (``--exclude``, ``--exclude-gitignore``
+and ``--exclude-dbtignore``).
 
 Exclusions are applied to the temporary copy of the project that deploy
 assembles before uploading, so an excluded file is never sent to the stage the
 dbt project object is created from. The source directory is never modified.
+
+``.gitignore`` and ``.dbtignore`` use the same gitignore rules. When several
+sources are active, a path is excluded if any of them excludes it, so a ``!``
+rule only re-includes paths excluded earlier in its own file.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from snowflake.cli._plugins.dbt.constants import DBTIGNORE_FILENAME
 from snowflake.cli.api.console import cli_console
 from snowflake.cli.api.constants import DEFAULT_SIZE_LIMIT_MB
 from snowflake.cli.api.exceptions import CliArgumentError, CliError
@@ -220,7 +226,7 @@ def _parse_gitignore_line(line: str) -> _GitignoreRule | None:
     try:
         regex: re.Pattern[str] | None = re.compile(_translate_glob(line), re.DOTALL)
     except _UnmatchablePatternError:
-        log.debug("Ignoring .gitignore pattern that can never match: %r", original)
+        log.debug("Ignoring ignore-file pattern that can never match: %r", original)
         regex = None
     return _GitignoreRule(
         pattern=original,
@@ -232,7 +238,7 @@ def _parse_gitignore_line(line: str) -> _GitignoreRule | None:
 
 
 def parse_gitignore(text: str) -> list[_GitignoreRule]:
-    """Parse ``.gitignore`` content into rules, in file order."""
+    """Parse ``.gitignore`` or ``.dbtignore`` content into rules, in file order."""
     if text.startswith("\ufeff"):
         text = text[1:]
     rules = []
@@ -272,26 +278,40 @@ class GitignoreMatcher:
         return self.is_ignored(rel_path, is_dir)
 
 
-def load_gitignore(project_root: SecurePath) -> GitignoreMatcher | None:
-    """Load the project-root ``.gitignore``, or warn and return None if absent."""
-    gitignore = project_root / GITIGNORE_FILENAME
-    if not gitignore.path.exists():
+def _load_ignore_file(
+    project_root: SecurePath, filename: str, flag: str
+) -> GitignoreMatcher | None:
+    """Load the project-root ignore file ``filename``, or warn and return None.
+
+    ``flag`` is the option that asked for it, named in the messages.
+    """
+    ignore_file = project_root / filename
+    if not ignore_file.path.exists():
         cli_console.warning(
-            f"--exclude-gitignore was passed but no {GITIGNORE_FILENAME} was found "
-            f"in {project_root.path}. No files were excluded by .gitignore rules."
+            f"{flag} was passed but no {filename} was found "
+            f"in {project_root.path}. No files were excluded by {filename} rules."
         )
         return None
-    if not gitignore.path.is_file():
+    if not ignore_file.path.is_file():
         raise CliError(
-            f"{gitignore.path} is not a file. Remove it or deploy without "
-            "--exclude-gitignore."
+            f"{ignore_file.path} is not a file. Remove it or deploy without {flag}."
         )
-    text = gitignore.read_text(
+    text = ignore_file.read_text(
         file_size_limit_mb=DEFAULT_SIZE_LIMIT_MB,
         encoding="utf-8",
         errors="surrogateescape",
     )
     return GitignoreMatcher(parse_gitignore(text))
+
+
+def load_gitignore(project_root: SecurePath) -> GitignoreMatcher | None:
+    """Load the project-root ``.gitignore``, or warn and return None if absent."""
+    return _load_ignore_file(project_root, GITIGNORE_FILENAME, "--exclude-gitignore")
+
+
+def load_dbtignore(project_root: SecurePath) -> GitignoreMatcher | None:
+    """Load the project-root ``.dbtignore``, or warn and return None if absent."""
+    return _load_ignore_file(project_root, DBTIGNORE_FILENAME, "--exclude-dbtignore")
 
 
 def normalize_exclude_path(value: str, project_root: Path) -> Path:
@@ -353,6 +373,7 @@ class DeployExclusions:
     source_root: Path
     explicit: list[Path] = field(default_factory=list)
     gitignore: GitignoreMatcher | None = None
+    dbtignore: GitignoreMatcher | None = None
 
     @classmethod
     def build(
@@ -361,6 +382,7 @@ class DeployExclusions:
         exclude: Iterable[str] | None,
         exclude_gitignore: bool,
         protected: Mapping[str, str],
+        exclude_dbtignore: bool = False,
     ) -> "DeployExclusions":
         """Validate the requested exclusions before anything is uploaded.
 
@@ -373,9 +395,9 @@ class DeployExclusions:
             if rel == Path(GITIGNORE_FILENAME):
                 raise CliArgumentError(
                     f"--exclude {value!r} names the {GITIGNORE_FILENAME} file. "
-                    "Files and folders whose names start with a dot are never "
-                    "uploaded. To exclude the files listed in .gitignore, pass "
-                    "--exclude-gitignore."
+                    "Files and folders whose names start with a dot, other than "
+                    f"{DBTIGNORE_FILENAME}, are never uploaded. To exclude the "
+                    "files listed in .gitignore, pass --exclude-gitignore."
                 )
             protected_name = _protected_name(project_root.path, rel, protected)
             if protected_name is not None:
@@ -395,13 +417,26 @@ class DeployExclusions:
             if rel not in explicit:
                 explicit.append(rel)
         gitignore = load_gitignore(project_root) if exclude_gitignore else None
+        dbtignore = load_dbtignore(project_root) if exclude_dbtignore else None
         return cls(
-            explicit=explicit, gitignore=gitignore, source_root=project_root.path
+            explicit=explicit,
+            gitignore=gitignore,
+            dbtignore=dbtignore,
+            source_root=project_root.path,
         )
 
     @property
     def active(self) -> bool:
-        return bool(self.explicit) or self.gitignore is not None
+        return bool(self.explicit) or bool(self._ignore_files)
+
+    @property
+    def _ignore_files(self) -> list[tuple[str, GitignoreMatcher]]:
+        """The loaded ignore files, as (file name, matcher) pairs."""
+        loaded = [
+            (GITIGNORE_FILENAME, self.gitignore),
+            (DBTIGNORE_FILENAME, self.dbtignore),
+        ]
+        return [(name, matcher) for name, matcher in loaded if matcher is not None]
 
     def excludes(self, rel_path: str | Path) -> bool:
         """Whether a top-level file such as env.yml would be excluded.
@@ -414,8 +449,12 @@ class DeployExclusions:
         rel = Path(rel_path)
         if any(rel.is_relative_to(path) for path in self.explicit):
             return True
-        return self.gitignore is not None and self.gitignore.is_ignored_with_parents(
-            rel.as_posix(), is_dir=False
+        if rel == Path(DBTIGNORE_FILENAME):
+            # apply() keeps .dbtignore even when an ignore-file rule matches it.
+            return False
+        return any(
+            matcher.is_ignored_with_parents(rel.as_posix(), is_dir=False)
+            for _, matcher in self._ignore_files
         )
 
     def apply(
@@ -427,9 +466,11 @@ class DeployExclusions:
         """Remove excluded entries from ``staging_dir`` and return the files removed.
 
         ``staging_dir`` is the temporary copy that is uploaded. Paths in
-        ``protected`` (POSIX, relative to the root) are kept even when a
-        .gitignore rule matches them. That is reported with a warning, except
+        ``protected`` (POSIX, relative to the root) are kept even when an
+        ignore-file rule matches them. That is reported with a warning, except
         for ``injected`` paths, which the CLI wrote from another directory.
+        The project-root .dbtignore is also kept, so the server-side dbt parse
+        can apply it. Only an explicit ``--exclude .dbtignore`` removes it.
         """
         removed = 0
         for rel in self.explicit:
@@ -439,17 +480,27 @@ class DeployExclusions:
                 continue
             removed += _remove(target)
             log.debug("Excluded %s (--exclude)", rel)
-        if self.gitignore is not None:
-            removed += self._apply_gitignore(staging_dir, protected, injected)
+        if self._ignore_files:
+            removed += self._apply_ignore_files(staging_dir, protected, injected)
         return removed
 
-    def _apply_gitignore(
+    def _matching_ignore_file(self, rel: str, is_dir: bool) -> str | None:
+        """The name of the first ignore file that excludes ``rel``, if any."""
+        for name, matcher in self._ignore_files:
+            if matcher.is_ignored(rel, is_dir=is_dir):
+                return name
+        return None
+
+    def _apply_ignore_files(
         self,
         staging_dir: Path,
         protected: Set[str],
         injected: Set[str],
     ) -> int:
-        assert self.gitignore is not None
+        # One top-down walk for all ignore files. Not descending into a folder
+        # that any file excludes gives each file git's semantics and makes the
+        # result their union: a "!" rule cannot re-include what another file
+        # excluded.
         removed = 0
         for dirpath, dirnames, filenames in os.walk(staging_dir):
             current = Path(dirpath)
@@ -462,26 +513,35 @@ class DeployExclusions:
                 # symlinked folder, while "shared" does. Staging has replaced
                 # the symlink with a real folder, so ask the source tree.
                 is_dir = not self._is_source_symlink(rel)
-                if self.gitignore.is_ignored(rel, is_dir=is_dir):
+                source = self._matching_ignore_file(rel, is_dir=is_dir)
+                if source is not None:
                     removed += _remove(current / name)
-                    log.debug("Excluded %s/ (.gitignore)", rel)
+                    log.debug("Excluded %s/ (%s)", rel, source)
                 else:
                     kept_dirs.append(name)
             dirnames[:] = kept_dirs
             for name in sorted(filenames):
                 rel = prefix + name
-                if not self.gitignore.is_ignored(rel, is_dir=False):
+                source = self._matching_ignore_file(rel, is_dir=False)
+                if source is None:
+                    continue
+                if rel == DBTIGNORE_FILENAME:
+                    cli_console.warning(
+                        f"{DBTIGNORE_FILENAME} matches a {source} rule but was "
+                        "uploaded anyway, so dbt can apply it. To leave it out, "
+                        f"pass --exclude {DBTIGNORE_FILENAME}."
+                    )
                     continue
                 if rel in protected:
                     if rel not in injected:
                         cli_console.warning(
-                            f"{rel} matches a {GITIGNORE_FILENAME} rule but is "
+                            f"{rel} matches a {source} rule but is "
                             "required to deploy a dbt project, so it was uploaded "
                             "anyway."
                         )
                     continue
                 removed += _remove(current / name)
-                log.debug("Excluded %s (.gitignore)", rel)
+                log.debug("Excluded %s (%s)", rel, source)
         return removed
 
     def _is_source_symlink(self, rel: str) -> bool:
