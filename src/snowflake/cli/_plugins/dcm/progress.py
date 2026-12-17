@@ -66,6 +66,7 @@ PURGE = StepDefinition("DEPLOY", "PURGE")
 TEST = StepDefinition("TEST", "TEST")
 EXPECTATIONS = StepDefinition("EXPECTATIONS", "EXPECTATIONS")
 ANALYZE = StepDefinition("ANALYZE", "ANALYZE")
+IMPORT = StepDefinition("IMPORT", "IMPORT")
 
 
 class FileUploadProgress:

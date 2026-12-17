@@ -17,6 +17,7 @@ from snowflake.cli.api.feature_flags import FeatureFlag
 from snowflake.cli.api.identifiers import FQN, AccountIdentifier
 from snowflake.cli.api.secure_path import SecurePath
 from snowflake.cli.api.utils.path_utils import change_directory
+from snowflake.connector import ProgrammingError
 
 from tests.dcm.encoding_console import encoded_console
 from tests_common.feature_flag_utils import with_feature_flags
@@ -6289,3 +6290,392 @@ class TestDCMInit:
         assert "Could not determine the current role" in result.output
         assert not (tmp_path / "myproj").exists()
         mock_dcm_manager().create.assert_not_called()
+
+
+def _import_response(imported_only: bool = False):
+    objects = [
+        {
+            "type": "SCHEMA",
+            "name": "MY_DB.PUBLIC",
+            "status": "SUCCESS",
+            "definition": "DEFINE SCHEMA MY_DB.PUBLIC;",
+        },
+        {
+            "type": "TABLE",
+            "name": "MY_DB.PUBLIC.CUSTOMERS",
+            "status": "SUCCESS",
+            "definition": "DEFINE TABLE MY_DB.PUBLIC.CUSTOMERS (\n\tID NUMBER(38,0)\n);",
+        },
+    ]
+    if not imported_only:
+        objects.append(
+            {
+                "type": "VIEW",
+                "name": "MY_DB.PUBLIC.TEMP_VIEW",
+                "status": "NOT_SUPPORTED",
+                "message": "MY_DB.PUBLIC.TEMP_VIEW is a temporary view, which isn't supported.",
+            }
+        )
+    failed = 0 if imported_only else 1
+    return {
+        "format_version": 1,
+        "summary": {"migrated": 2, "failed": failed},
+        "objects": objects,
+    }
+
+
+def _import_cursor(mock_cursor, response):
+    return mock_cursor(rows=[(json.dumps(response),)], columns=("result",))
+
+
+def _sent_selection(mock_dcm_manager):
+    """The selection passed to SYSTEM$DDL_TO_DCM_DEFINITIONS, as sent."""
+    return mock_dcm_manager().import_definitions.call_args.kwargs["selection"].to_json()
+
+
+class TestDCMImport:
+    def test_import_scope_mode_writes_local_file(
+        self,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "sources" / "definitions" / "imported.sql"
+        mock_dcm_manager().import_definitions.return_value = mock_cursor(
+            rows=[(json.dumps(_import_response()),)],
+            columns=("result",),
+        )
+
+        result = runner.invoke(
+            [
+                "dcm",
+                "import",
+                "--scope",
+                "MY_DB.PUBLIC",
+                "--scope",
+                "MY_DB.ANALYTICS",
+                "--output-file",
+                str(output_file),
+            ]
+        )
+
+        assert result.exit_code == 0, result.output
+        mock_dcm_manager().import_definitions.assert_called_once()
+        assert _sent_selection(mock_dcm_manager) == {
+            "scopes": [
+                {"database": "MY_DB", "schemas": ["PUBLIC"]},
+                {"database": "MY_DB", "schemas": ["ANALYTICS"]},
+            ]
+        }
+        assert output_file.exists()
+        assert output_file.read_text(encoding="utf-8") == (
+            "DEFINE SCHEMA MY_DB.PUBLIC;\n"
+            "DEFINE TABLE MY_DB.PUBLIC.CUSTOMERS (\n\tID NUMBER(38,0)\n);\n"
+        )
+        assert "2 imported, 1 not supported out of 3 total." in result.output
+        assert "Definitions written to" in result.output
+        assert "imported.sql" in result.output
+
+    def test_import_objects_mode(
+        self,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        response = _import_response(imported_only=True)
+        response["objects"].append(
+            {
+                "type": "PROCEDURE",
+                "name": "MY_DB.PUBLIC.PROC(NUMBER, VARCHAR)",
+                "status": "SUCCESS",
+                "definition": "DEFINE PROCEDURE MY_DB.PUBLIC.PROC(X NUMBER, Y VARCHAR);",
+            }
+        )
+        mock_dcm_manager().import_definitions.return_value = _import_cursor(
+            mock_cursor, response
+        )
+
+        result = runner.invoke(
+            [
+                "dcm",
+                "import",
+                "--object",
+                "TABLE:MY_DB.PUBLIC.CUSTOMERS",
+                "--object",
+                "PROCEDURE:MY_DB.PUBLIC.PROC(NUMBER, VARCHAR)",
+                "-o",
+                str(output_file),
+            ]
+        )
+
+        assert result.exit_code == 0, result.output
+        mock_dcm_manager().import_definitions.assert_called_once()
+        assert _sent_selection(mock_dcm_manager) == {
+            "objects": [
+                {"type": "TABLE", "name": "MY_DB.PUBLIC.CUSTOMERS"},
+                {
+                    "type": "PROCEDURE",
+                    "name": "MY_DB.PUBLIC.PROC(NUMBER, VARCHAR)",
+                },
+            ]
+        }
+        assert output_file.exists()
+
+    def test_import_objects_mode_fails_when_an_object_is_not_imported(
+        self,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        mock_dcm_manager().import_definitions.return_value = _import_cursor(
+            mock_cursor, _import_response()
+        )
+
+        result = runner.invoke(
+            [
+                "dcm",
+                "import",
+                "--object",
+                "TABLE:MY_DB.PUBLIC.CUSTOMERS",
+                "--object",
+                "VIEW:MY_DB.PUBLIC.TEMP_VIEW",
+                "-o",
+                str(output_file),
+            ]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "2 imported, 1 not supported out of 3 total." in result.output
+        assert "DEFINE TABLE MY_DB.PUBLIC.CUSTOMERS" in output_file.read_text(
+            encoding="utf-8"
+        )
+
+    def test_import_scopes_and_objects_in_one_call(
+        self,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        mock_dcm_manager().import_definitions.return_value = _import_cursor(
+            mock_cursor, _import_response()
+        )
+
+        result = runner.invoke(
+            [
+                "dcm",
+                "import",
+                "--scope",
+                "MY_DB.PUBLIC",
+                "--object",
+                "TABLE:MY_DB.PUBLIC.CUSTOMERS",
+                "--object",
+                "VIEW:OTHER_DB.PUBLIC.V1",
+                "-o",
+                str(output_file),
+            ]
+        )
+
+        # VIEW:OTHER_DB.PUBLIC.V1 was listed but not returned, so it fails.
+        assert result.exit_code == 1, result.output
+        mock_dcm_manager().import_definitions.assert_called_once()
+        assert _sent_selection(mock_dcm_manager) == {
+            "scopes": [{"database": "MY_DB", "schemas": ["PUBLIC"]}],
+            "objects": [
+                {"type": "TABLE", "name": "MY_DB.PUBLIC.CUSTOMERS"},
+                {"type": "VIEW", "name": "OTHER_DB.PUBLIC.V1"},
+            ],
+        }
+        assert "DEFINE TABLE MY_DB.PUBLIC.CUSTOMERS" in output_file.read_text(
+            encoding="utf-8"
+        )
+
+    def test_import_runs_one_import_step(
+        self,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        mock_multistep_progress,
+        tmp_path,
+    ):
+        mock_dcm_manager().import_definitions.return_value = _import_cursor(
+            mock_cursor, _import_response(imported_only=True)
+        )
+
+        result = runner.invoke(
+            ["dcm", "import", "--scope", "MY_DB", "-o", str(tmp_path / "out.sql")]
+        )
+
+        assert result.exit_code == 0, result.output
+        steps = mock_multistep_progress.call_args.args[0]
+        assert [step.label for step in steps] == ["IMPORT"]
+
+    @pytest.mark.parametrize(
+        "content", ["DEFINE TABLE EXISTING (ID INT);\n", ""], ids=["full", "empty"]
+    )
+    def test_import_refuses_to_overwrite_existing_file_without_force(
+        self,
+        content,
+        mock_dcm_manager,
+        runner,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        output_file.write_text(content, encoding="utf-8")
+
+        result = runner.invoke(
+            [
+                "dcm",
+                "import",
+                "--scope",
+                "MY_DB",
+                "--output-file",
+                str(output_file),
+            ]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "already exists. Use --force to overwrite it." in " ".join(
+            result.output.replace("|", " ").split()
+        )
+        mock_dcm_manager().import_definitions.assert_not_called()
+        assert output_file.read_text(encoding="utf-8") == content
+
+    def test_import_overwrites_existing_file_with_force(
+        self,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        output_file.write_text("DEFINE TABLE EXISTING (ID INT);\n", encoding="utf-8")
+        mock_dcm_manager().import_definitions.return_value = _import_cursor(
+            mock_cursor, _import_response()
+        )
+
+        result = runner.invoke(
+            [
+                "dcm",
+                "import",
+                "--scope",
+                "MY_DB",
+                "--output-file",
+                str(output_file),
+                "--force",
+            ]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "DEFINE TABLE MY_DB.PUBLIC.CUSTOMERS" in output_file.read_text(
+            encoding="utf-8"
+        )
+        assert "EXISTING" not in output_file.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize(
+        "scopes,error,expected_message",
+        [
+            (
+                ["MY_DB"],
+                ProgrammingError(
+                    msg="The SYSTEM$DDL_TO_DCM_DEFINITIONS result is larger than "
+                    "16 MB. Select fewer objects.",
+                    errno=1766,
+                ),
+                "result is larger than 16 MB. Select fewer objects.",
+            ),
+            (
+                ["MY_DB"],
+                ProgrammingError(
+                    msg="Invalid selection for SYSTEM$DDL_TO_DCM_DEFINITIONS: "
+                    "unsupported type: TABLES.",
+                    errno=1765,
+                ),
+                "unsupported type: TABLES.",
+            ),
+        ],
+        ids=["too_large", "other_server_error"],
+    )
+    def test_import_shows_server_errors(
+        self,
+        scopes,
+        error,
+        expected_message,
+        mock_dcm_manager,
+        runner,
+        mock_connect,
+        tmp_path,
+    ):
+        output_file = tmp_path / "imported.sql"
+        mock_dcm_manager().import_definitions.side_effect = error
+        scope_args = [arg for scope in scopes for arg in ("--scope", scope)]
+
+        result = runner.invoke(["dcm", "import", *scope_args, "-o", str(output_file)])
+
+        assert result.exit_code == 1, result.output
+        assert expected_message in " ".join(result.output.replace("|", " ").split())
+        assert not output_file.exists()
+
+    def test_import_needs_a_scope_or_an_object_even_with_a_database(
+        self, mock_dcm_manager, runner, mock_connect, tmp_path
+    ):
+        output_file = tmp_path / "imported.sql"
+        result = runner.invoke(
+            ["dcm", "import", "--output-file", str(output_file), "--database", "MY_DB"]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "At least one --scope or --object must be provided" in result.output
+        mock_dcm_manager().import_definitions.assert_not_called()
+
+    @pytest.mark.parametrize("format_name", ["json", "json_ext"])
+    def test_import_respects_json_output_formats(
+        self,
+        mock_dcm_manager,
+        runner,
+        mock_cursor,
+        mock_connect,
+        tmp_path,
+        format_name,
+    ):
+        output_file = tmp_path / "imported.sql"
+        response_data = _import_response()
+        mock_dcm_manager().import_definitions.return_value = _mock_cursor_for_format(
+            mock_cursor, response_data, format_name
+        )
+
+        result = runner.invoke(
+            [
+                "dcm",
+                "import",
+                "--scope",
+                "MY_DB",
+                "--output-file",
+                str(output_file),
+                "--format",
+                format_name,
+            ]
+        )
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        _assert_format_result(payload, response_data, format_name)
+        assert output_file.exists()
+
+    def test_import_shown_in_help(self, runner):
+        result = runner.invoke(["dcm", "--help"])
+        assert result.exit_code == 0
+        assert "import" in result.output

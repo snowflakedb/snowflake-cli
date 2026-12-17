@@ -62,6 +62,7 @@ _COMMAND_DOCS_MIGRATION_PENDING_PATHS: frozenset[tuple[str, ...]] = frozenset(
         # line and have no prod-docs pages yet.
         ("dcm", "compile"),
         ("dcm", "dependencies"),
+        ("dcm", "import"),
         ("dcm", "init"),
         # feature — prod-docs pages are authored in a separate Snowflake docs
         # change; remove these when that migration PR lands.

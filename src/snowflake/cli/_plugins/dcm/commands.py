@@ -31,6 +31,9 @@ from snowflake.cli._plugins.dcm.fanout.orchestrator import (
     run_fanout,
 )
 from snowflake.cli._plugins.dcm.glyphs import warning_mark
+from snowflake.cli._plugins.dcm.import_selection import (
+    build_selection,
+)
 from snowflake.cli._plugins.dcm.manager import DCMProjectManager
 from snowflake.cli._plugins.dcm.models import (
     DEFAULT_DEFINITION_FILE_NAME,
@@ -57,6 +60,7 @@ from snowflake.cli._plugins.dcm.progress import (
     COMPILE,
     DEPLOY,
     EXPECTATIONS,
+    IMPORT,
     PLAN,
     POST_HOOK,
     PREVIEW,
@@ -71,11 +75,15 @@ from snowflake.cli._plugins.dcm.reporters import (
     AnalyzeErrorsReporter,
     AnalyzeReporter,
     DependenciesReporter,
+    ImportReporter,
     PlanReporter,
     RefreshReporter,
     Reporter,
     TestReporter,
     UnitTestReporter,
+)
+from snowflake.cli._plugins.dcm.reporters.import_definitions import (
+    ensure_writable_output_file,
 )
 from snowflake.cli._plugins.dcm.utils import (
     RAW_ANALYZE_COMMAND_NAME,
@@ -2932,3 +2940,54 @@ def test(
                     )
 
         return _process_test_outcomes(outcomes, execution_failures)
+
+
+@app.command(
+    name="import",
+    requires_connection=True,
+)
+def import_definitions(
+    output_file: SecurePath = typer.Option(
+        ...,
+        "--output-file",
+        "-o",
+        help="Local file path where generated DCM definitions will be written.",
+        show_default=False,
+        click_type=LocalFileType(),
+    ),
+    scopes: Optional[List[str]] = typer.Option(
+        None,
+        "--scope",
+        help="Database or schema to import, as DATABASE[.SCHEMA], followed by ,type=TYPE for each type to import from it; without a type, every type is imported (for example, MY_DB, MY_DB.PUBLIC, or MY_DB.PUBLIC,type=VIEW). Type names are not case-sensitive. Repeat the flag to import more, and combine it with --object.",
+        show_default=False,
+    ),
+    objects: Optional[List[str]] = typer.Option(
+        None,
+        "--object",
+        help="Object to import, as TYPE:NAME with a fully qualified name; procedures and functions also list their argument types (for example, TABLE:MY_DB.PUBLIC.ORDERS or PROCEDURE:DB.S.P(NUMBER)). Repeat the flag to import more, and combine it with --scope.",
+        show_default=False,
+    ),
+    force: bool = ForceOption,
+    **options,
+):
+    """
+    Imports existing Snowflake objects as DCM DEFINE statements into a local SQL file.
+    """
+    selection = build_selection(scopes=scopes, objects=objects)
+    ensure_writable_output_file(output_file, force=force)
+
+    progress = MultiStepProgress([IMPORT])
+    with progress_session(progress):
+        manager = DCMProjectManager()
+        result = progress.run_step(
+            IMPORT.key,
+            lambda step: manager.import_definitions(selection=selection),
+        )
+
+    reporter = ImportReporter(
+        output_file=output_file,
+        overwrite=force,
+        listed_objects=selection.objects,
+        scopes=selection.scopes,
+    )
+    return reporter.process(result)
