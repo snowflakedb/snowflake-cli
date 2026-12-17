@@ -16,6 +16,7 @@ from unittest import mock
 
 import pytest
 from snowflake.cli._plugins.dcm.glyphs import fail_mark, pass_mark, tree_leaf
+from snowflake.cli._plugins.dcm.import_selection import ImportObject, ImportScope
 from snowflake.cli._plugins.dcm.reporters.import_definitions import (
     ImportReporter,
     ensure_writable_output_file,
@@ -55,6 +56,10 @@ MISSING_TABLE = {
     "status": "NOT_VISIBLE",
     "message": "TABLE 'DB.PUBLIC.MISSING' does not exist or is not authorized.",
 }
+
+
+def _listed(entry):
+    return ImportObject(object_type=entry["type"], name=entry["name"])
 
 
 def _response(*objects):
@@ -171,15 +176,63 @@ class TestImportReporter:
         assert message == "0 imported, 1 not visible out of 1 total."
         assert f"Nothing was written to {output.path.resolve()}." in out
 
-    def test_succeeds_when_the_selection_matches_no_object(self, tmp_path):
+    def test_succeeds_when_a_scope_matches_no_object(self, tmp_path):
         output = SecurePath(tmp_path) / "definitions.sql"
-        reporter = ImportReporter(output_file=output)
+        reporter = ImportReporter(
+            output_file=output, scopes=[ImportScope(database="DB", schema="EMPTY")]
+        )
 
         out = capture_reporter_output(reporter, _response())
 
         assert not output.path.exists()
-        assert "No objects found matching the selection." in out
         assert "Nothing was written to" in out
+        assert "No objects found matching the selection." in out
+        assert "Error" not in out
+
+    @pytest.mark.parametrize(
+        "scopes,hidden,reason",
+        [
+            (
+                [
+                    ImportScope(database="import_demi"),
+                    ImportScope("DB", types=("TABLE",)),
+                ],
+                {"type": "DATABASE", "name": "IMPORT_DEMI", "status": "NOT_VISIBLE"},
+                "Database import_demi is not visible.",
+            ),
+            (
+                [ImportScope("db", schema="PUBLIC"), ImportScope("db", schema="nope")],
+                {"type": "SCHEMA", "name": "DB.NOPE", "status": "NOT_VISIBLE"},
+                "Schema db.nope is not visible.",
+            ),
+            (
+                [ImportScope(database='"Db"', schema='"No Pe"')],
+                {"type": "SCHEMA", "name": '"Db"."No Pe"', "status": "NOT_VISIBLE"},
+                'Schema "Db"."No Pe" is not visible.',
+            ),
+        ],
+    )
+    def test_a_scope_database_or_schema_that_is_not_visible_fails(
+        self, tmp_path, scopes, hidden, reason
+    ):
+        output = SecurePath(tmp_path) / "definitions.sql"
+        reporter = ImportReporter(output_file=output, scopes=scopes)
+
+        out, message = _output_and_failure_message(reporter, _response(hidden, TABLE))
+
+        assert output.path.read_text(encoding="utf-8") == TABLE["definition"] + "\n"
+        assert f"Definitions written to {output.path.resolve()}." in out
+        assert message == f"1 imported, 1 not visible out of 2 total. {reason}"
+
+    def test_an_object_a_scope_found_but_cannot_see_does_not_fail(self, tmp_path):
+        output = SecurePath(tmp_path) / "definitions.sql"
+        reporter = ImportReporter(
+            output_file=output, scopes=[ImportScope(database="DB")]
+        )
+
+        out = capture_reporter_output(reporter, _response(TABLE, MISSING_TABLE))
+
+        assert "1 imported, 1 not visible out of 2 total." in out
         assert "Error" not in out
 
     def test_keeps_an_existing_file_when_nothing_was_imported(self, tmp_path):
@@ -191,6 +244,183 @@ class TestImportReporter:
 
         assert target.read_text() == "DEFINE TABLE OLD (ID INT);\n"
         assert "Nothing was written to" in out
+
+    def test_a_listed_object_that_was_not_imported_fails_but_the_rest_is_written(
+        self, tmp_path
+    ):
+        output = SecurePath(tmp_path) / "definitions.sql"
+        reporter = ImportReporter(
+            output_file=output, listed_objects=[_listed(TABLE), _listed(TEMP_VIEW)]
+        )
+
+        out, message = _output_and_failure_message(
+            reporter, _response(TABLE, TEMP_VIEW)
+        )
+
+        assert output.path.read_text(encoding="utf-8") == TABLE["definition"] + "\n"
+        assert f"Definitions written to {output.path.resolve()}." in out
+        assert message == (
+            "1 imported, 1 not supported out of 2 total. "
+            "VIEW DB.PUBLIC.V_TEMP was listed but not imported."
+        )
+
+    def test_a_listed_object_that_was_not_imported_fails_next_to_a_scope(
+        self, tmp_path
+    ):
+        output = SecurePath(tmp_path) / "definitions.sql"
+        reporter = ImportReporter(
+            output_file=output, listed_objects=[_listed(MISSING_TABLE)]
+        )
+
+        _, message = _output_and_failure_message(
+            reporter, _response(SCHEMA, TABLE, TEMP_VIEW, MISSING_TABLE)
+        )
+
+        assert message == (
+            "2 imported, 1 not supported, 1 not visible out of 4 total. "
+            "TABLE DB.PUBLIC.MISSING was listed but not imported."
+        )
+
+    def test_objects_only_a_scope_selected_do_not_fail_when_listed_ones_imported(
+        self, tmp_path
+    ):
+        output = SecurePath(tmp_path) / "definitions.sql"
+        reporter = ImportReporter(output_file=output, listed_objects=[_listed(TABLE)])
+
+        out = capture_reporter_output(reporter, _response(SCHEMA, TABLE, TEMP_VIEW))
+
+        assert "2 imported, 1 not supported out of 3 total." in out
+        assert "Error" not in out
+
+    def test_succeeds_when_every_listed_object_was_imported(self, tmp_path):
+        output = SecurePath(tmp_path) / "definitions.sql"
+        reporter = ImportReporter(
+            output_file=output, listed_objects=[_listed(SCHEMA), _listed(TABLE)]
+        )
+
+        out = capture_reporter_output(reporter, _response(SCHEMA, TABLE))
+
+        assert "2 imported out of 2 total." in out
+
+    @pytest.mark.parametrize(
+        "listed_type,listed_name",
+        [
+            ("table", "db.public.t1"),
+            ("TABLE", '"DB"."PUBLIC"."T1"'),
+            ("TABLE", 'db . public . "T1"'),
+        ],
+    )
+    def test_a_listed_object_matches_the_name_the_server_resolved(
+        self, tmp_path, listed_type, listed_name
+    ):
+        output = SecurePath(tmp_path) / "definitions.sql"
+        reporter = ImportReporter(
+            output_file=output,
+            listed_objects=[ImportObject(object_type=listed_type, name=listed_name)],
+        )
+
+        out = capture_reporter_output(reporter, _response(TABLE))
+
+        assert "1 imported out of 1 total." in out
+        assert "Error" not in out
+
+    def test_a_listed_procedure_matches_whatever_argument_type_aliases_it_uses(
+        self, tmp_path
+    ):
+        output = SecurePath(tmp_path) / "definitions.sql"
+        procedure = {
+            "type": "PROCEDURE",
+            "name": "DB.PUBLIC.ADD_ONE(NUMBER, VARCHAR)",
+            "status": "SUCCESS",
+            "definition": "DEFINE PROCEDURE DB.PUBLIC.ADD_ONE(X NUMBER, Y VARCHAR);",
+        }
+        reporter = ImportReporter(
+            output_file=output,
+            listed_objects=[
+                ImportObject(
+                    object_type="procedure", name="db.public.add_one(int, string)"
+                )
+            ],
+        )
+
+        out = capture_reporter_output(reporter, _response(procedure))
+
+        assert "1 imported out of 1 total." in out
+        assert "Error" not in out
+
+    @pytest.mark.parametrize(
+        "scopes", [[], [ImportScope("DB", schema="S", types=("PROCEDURE",))]]
+    )
+    def test_a_listed_overload_matches_with_its_argument_type_aliases(
+        self, tmp_path, scopes
+    ):
+        output = SecurePath(tmp_path) / "definitions.sql"
+        no_arguments = {
+            "type": "PROCEDURE",
+            "name": "DB.S.P()",
+            "status": "SUCCESS",
+            "definition": "DEFINE PROCEDURE DB.S.P();",
+        }
+        number = {
+            "type": "PROCEDURE",
+            "name": "DB.S.P(NUMBER)",
+            "status": "SUCCESS",
+            "definition": "DEFINE PROCEDURE DB.S.P(X NUMBER(38,0));",
+        }
+        reporter = ImportReporter(
+            output_file=output,
+            listed_objects=[
+                ImportObject(object_type="PROCEDURE", name="DB.S.P(INT)"),
+                ImportObject(object_type="PROCEDURE", name="DB.S.P()"),
+            ],
+            scopes=scopes,
+        )
+
+        out = capture_reporter_output(reporter, _response(no_arguments, number))
+
+        assert "2 imported out of 2 total." in out
+        assert "Error" not in out
+
+    def test_a_quoted_name_does_not_match_the_same_name_in_another_case(self, tmp_path):
+        output = SecurePath(tmp_path) / "definitions.sql"
+        reporter = ImportReporter(
+            output_file=output,
+            listed_objects=[ImportObject(object_type="TABLE", name='DB.PUBLIC."t1"')],
+        )
+
+        _, message = _output_and_failure_message(reporter, _response(TABLE))
+
+        assert message == (
+            '1 imported out of 1 total. TABLE DB.PUBLIC."t1" was listed but not imported.'
+        )
+
+    def test_a_listed_procedure_does_not_match_another_overload(self, tmp_path):
+        output = SecurePath(tmp_path) / "definitions.sql"
+        imported = {
+            "type": "PROCEDURE",
+            "name": "DB.S.P(NUMBER)",
+            "status": "SUCCESS",
+            "definition": "DEFINE PROCEDURE DB.S.P(X NUMBER);",
+        }
+        missing = {
+            "type": "PROCEDURE",
+            "name": "DB.S.P(VARCHAR)",
+            "status": "NOT_VISIBLE",
+        }
+        reporter = ImportReporter(
+            output_file=output,
+            listed_objects=[
+                ImportObject(object_type="PROCEDURE", name="DB.S.P(STRING)")
+            ],
+            scopes=[ImportScope("DB", schema="S", types=("PROCEDURE",))],
+        )
+
+        _, message = _output_and_failure_message(reporter, _response(imported, missing))
+
+        assert message == (
+            "1 imported, 1 not visible out of 2 total. "
+            "PROCEDURE DB.S.P(STRING) was listed but not imported."
+        )
 
     def test_a_success_without_a_definition_is_not_counted_as_imported(self, tmp_path):
         output = SecurePath(tmp_path) / "definitions.sql"

@@ -21,11 +21,17 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set
 
 from rich.text import Text
 from snowflake.cli._plugins.dcm import styles
 from snowflake.cli._plugins.dcm.glyphs import fail_mark, pass_mark, tree_leaf
+from snowflake.cli._plugins.dcm.import_selection import (
+    ImportObject,
+    ImportScope,
+    ObjectKey,
+    object_key,
+)
 from snowflake.cli._plugins.dcm.reporters.base import Reporter
 from snowflake.cli.api.console.console import cli_console
 from snowflake.cli.api.exceptions import CliError
@@ -78,6 +84,18 @@ def join_definitions(definitions: List[str]) -> str:
     return text
 
 
+def _scope_locations(scopes: Sequence[ImportScope]) -> Dict[ObjectKey, str]:
+    """The databases and schemas the scopes name, which must exist like a listed
+    object, each with how it is shown in an error."""
+    locations: Dict[ObjectKey, str] = {}
+    for scope in scopes:
+        locations[object_key("DATABASE", scope.database)] = f"Database {scope.database}"
+        if scope.schema is not None:
+            name = f"{scope.database}.{scope.schema}"
+            locations[object_key("SCHEMA", name)] = f"Schema {name}"
+    return locations
+
+
 def _non_empty_text(value: Any) -> Optional[str]:
     return value if isinstance(value, str) and value else None
 
@@ -85,8 +103,11 @@ def _non_empty_text(value: Any) -> Optional[str]:
 class ImportReporter(Reporter[ImportObjectResult]):
     """Renders ``SYSTEM$DDL_TO_DCM_DEFINITIONS`` results and writes definitions to disk.
 
-    The import fails when objects were found and none was imported. A
-    selection that matches nothing does not fail it.
+    The import fails when an object in ``listed_objects`` (the ``--object``
+    values) was not imported, or when a database or schema that ``scopes`` names
+    is not visible. Objects that only a scope selected and that were not
+    imported do not fail it. A scope that matches nothing does not fail it
+    either, but objects found and none imported do.
     """
 
     STATUS_WIDTH = len(f"✗ {STATUS_NOT_SUPPORTED}")
@@ -95,11 +116,17 @@ class ImportReporter(Reporter[ImportObjectResult]):
         self,
         output_file: SecurePath,
         overwrite: bool = False,
+        listed_objects: Sequence[ImportObject] = (),
+        scopes: Sequence[ImportScope] = (),
     ):
         super().__init__()
         self.command_name = "import"
         self._output_file = output_file
         self._overwrite = overwrite
+        self._listed_objects = listed_objects
+        self._scope_locations = _scope_locations(scopes)
+        self._not_visible_keys: Set[ObjectKey] = set()
+        self._imported_keys: Set[ObjectKey] = set()
         self.imported_count = 0
         self.not_supported_count = 0
         self.not_visible_count = 0
@@ -149,10 +176,12 @@ class ImportReporter(Reporter[ImportObjectResult]):
             definition = _non_empty_text(entry.get("definition"))
             message = _non_empty_text(entry.get("message"))
 
+            key = object_key(obj_type, obj_name)
             imported = False
             if status == STATUS_SUCCESS and definition is not None:
                 imported = True
                 self.imported_count += 1
+                self._imported_keys.add(key)
                 self._definitions.append(definition)
             elif status == STATUS_SUCCESS:
                 log.warning(
@@ -166,6 +195,7 @@ class ImportReporter(Reporter[ImportObjectResult]):
                 self.not_supported_count += 1
             elif status == STATUS_NOT_VISIBLE:
                 self.not_visible_count += 1
+                self._not_visible_keys.add(key)
             else:
                 log.warning(
                     "SYSTEM$DDL_TO_DCM_DEFINITIONS returned status %r for %s %s.",
@@ -277,7 +307,33 @@ class ImportReporter(Reporter[ImportObjectResult]):
                 Text(" total."),
             ]
         )
+        renderables.extend(
+            Text(f" {reason}", style=styles.FAIL_STYLE)
+            for reason in self._failure_reasons()
+        )
         return renderables
 
     def _is_success(self) -> bool:
+        if self._failure_reasons():
+            return False
         return self.imported_count > 0 or self.failed_count == 0
+
+    def _failure_reasons(self) -> List[str]:
+        """Why the import fails beyond the counts: a hidden scope location or a
+        listed object that wasn't imported."""
+        reasons = [
+            f"{label} is not visible."
+            for key, label in self._scope_locations.items()
+            if key in self._not_visible_keys
+        ]
+        reasons.extend(
+            f"{listed.object_type} {listed.name} was listed but not imported."
+            for listed in self._listed_objects
+            if not self._was_imported(listed)
+        )
+        return reasons
+
+    def _was_imported(self, listed: ImportObject) -> bool:
+        # The server doesn't return a listed object again when a scope already
+        # returned it, so it is found by the key both share.
+        return object_key(listed.object_type, listed.name) in self._imported_keys

@@ -16,7 +16,9 @@ from snowflake.cli._plugins.dcm.import_selection import (
     ImportObject,
     ImportScope,
     ImportSelection,
+    ObjectKey,
     build_selection,
+    object_key,
 )
 from snowflake.cli.api.exceptions import CliError
 
@@ -163,3 +165,47 @@ def test_invalid_selections_raise_cli_error(kwargs, expected_msg):
     with pytest.raises(CliError) as error:
         build_selection(**kwargs)
     assert expected_msg in error.value.message
+
+
+@pytest.mark.parametrize(
+    "object_type,name,expected",
+    [
+        ("table", "db.public.t1", ObjectKey("TABLE", ("DB", "PUBLIC", "T1"), None)),
+        ("TABLE", '"Db".Public."T1"', ObjectKey("TABLE", ("Db", "PUBLIC", "T1"), None)),
+        (
+            "TABLE",
+            '"Import Demo,Q"."Raw.Data"."say ""hi"""',
+            ObjectKey("TABLE", ("Import Demo,Q", "Raw.Data", 'say "hi"'), None),
+        ),
+        (
+            "dynamic table",
+            "DB.S.DT",
+            ObjectKey("DYNAMIC_TABLE", ("DB", "S", "DT"), None),
+        ),
+        (
+            "procedure",
+            "db.s.p(number(38, 0), varchar)",
+            ObjectKey("PROCEDURE", ("DB", "S", "P"), "(NUMBER,VARCHAR)"),
+        ),
+        # The argument types the server returns, from qa6.
+        (
+            "FUNCTION",
+            "db.s.f(real, bigint, nvarchar(10), timestampntz, double precision, "
+            "vector(float,3), array(int), object(a int), map(string, int))",
+            ObjectKey(
+                "FUNCTION",
+                ("DB", "S", "F"),
+                "(FLOAT,NUMBER,VARCHAR,TIMESTAMP_NTZ,FLOAT,VECTOR(FLOAT,3),"
+                "ARRAY(NUMBER),OBJECT(A NUMBER),MAP(VARCHAR,NUMBER))",
+            ),
+        ),
+        ("PROCEDURE", "DB.S.P()", ObjectKey("PROCEDURE", ("DB", "S", "P"), "()")),
+        (
+            "FUNCTION",
+            '"Db"."S"."f(x)"(NUMBER)',
+            ObjectKey("FUNCTION", ("Db", "S", "f(x)"), "(NUMBER)"),
+        ),
+    ],
+)
+def test_object_key_resolves_names_as_snowflake_does(object_type, name, expected):
+    assert object_key(object_type, name) == expected
