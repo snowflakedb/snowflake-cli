@@ -16,7 +16,9 @@
 
 Checksums are the published rustup 1.29.1 archive files at
 https://static.rust-lang.org/rustup/archive/1.29.1/<target>/rustup-init[.exe].sha256
-The toolchain pin is rustc 1.98.1.
+Packaging downloads the binary from Snowflake Artifactory
+(development-static.rust-lang.org-virtual), a pull-through cache of
+static.rust-lang.org. The toolchain pin is rustc 1.98.1.
 
 On Windows packaging agents, Python urllib often lacks corporate CA roots
 (CERTIFICATE_VERIFY_FAILED). Downloads use curl.exe + schannel with verify on;
@@ -42,7 +44,12 @@ from urllib.parse import urlparse
 
 RUSTUP_VERSION = "1.29.1"
 RUST_TOOLCHAIN = "1.98.1"
-RUSTUP_ARCHIVE_PREFIX = f"https://static.rust-lang.org/rustup/archive/{RUSTUP_VERSION}/"
+ARTIFACTORY_HOST = "artifactory.ci1.us-west-2.aws-dev.app.snowflake.com"
+RUSTUP_VIRTUAL_REPO = "development-static.rust-lang.org-virtual"
+RUSTUP_ARCHIVE_PREFIX = (
+    f"https://{ARTIFACTORY_HOST}/artifactory/{RUSTUP_VIRTUAL_REPO}"
+    f"/rustup/archive/{RUSTUP_VERSION}/"
+)
 
 # Published SHA-256 of rustup-init 1.29.1 for each packaging host.
 RUSTUP_INIT_SHA256 = {
@@ -146,20 +153,25 @@ def verify_sha256(path: Path, expected: str) -> None:
 def assert_archive_url(url: str) -> None:
     parsed = urlparse(url)
     parts = [part for part in parsed.path.split("/") if part]
+    expected_prefix = [
+        "artifactory",
+        RUSTUP_VIRTUAL_REPO,
+        "rustup",
+        "archive",
+        RUSTUP_VERSION,
+    ]
     if (
         parsed.scheme != "https"
-        or parsed.netloc.lower() != "static.rust-lang.org"
+        or parsed.netloc.lower() != ARTIFACTORY_HOST
         or parsed.params
         or parsed.query
         or parsed.fragment
         or parsed.username
         or parsed.password
-        or len(parts) != 5
-        or parts[0] != "rustup"
-        or parts[1] != "archive"
-        or parts[2] != RUSTUP_VERSION
-        or parts[3] not in RUSTUP_INIT_SHA256
-        or parts[4] not in ("rustup-init", "rustup-init.exe")
+        or len(parts) != 7
+        or parts[:5] != expected_prefix
+        or parts[5] not in RUSTUP_INIT_SHA256
+        or parts[6] not in ("rustup-init", "rustup-init.exe")
         or ".." in parts
     ):
         raise ValueError("rustup-init URL is not the pinned rustup archive")

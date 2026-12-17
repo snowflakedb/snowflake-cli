@@ -29,6 +29,11 @@ WINDOWS_SCRIPT = REPO_ROOT / "scripts" / "packaging" / "win" / "build_snowflake_
 
 FIXTURE_BYTES = b"synthetic-rustup-init"
 FIXTURE_SHA256 = hashlib.sha256(FIXTURE_BYTES).hexdigest()
+_ARTIFACTORY_LINUX = (
+    "https://artifactory.ci1.us-west-2.aws-dev.app.snowflake.com/artifactory/"
+    "development-static.rust-lang.org-virtual/rustup/archive/1.29.1/"
+    "x86_64-unknown-linux-gnu/rustup-init"
+)
 
 
 class _OsNameProxy:
@@ -75,11 +80,36 @@ def test_rustup_target_rejects_unknown_host(helper):
         helper.rustup_target("Darwin", "ppc64")
 
 
-def test_rustup_init_url_stays_on_pinned_archive(helper):
-    url = helper.rustup_init_url("x86_64-unknown-linux-gnu")
-    assert url.startswith(helper.RUSTUP_ARCHIVE_PREFIX)
-    assert url.endswith("/rustup-init")
-    assert helper.RUSTUP_VERSION in url
+@pytest.mark.parametrize(
+    ("target", "filename"),
+    [
+        ("aarch64-apple-darwin", "rustup-init"),
+        ("x86_64-apple-darwin", "rustup-init"),
+        ("x86_64-unknown-linux-gnu", "rustup-init"),
+        ("aarch64-unknown-linux-gnu", "rustup-init"),
+        ("x86_64-pc-windows-msvc", "rustup-init.exe"),
+        ("aarch64-pc-windows-msvc", "rustup-init.exe"),
+    ],
+)
+def test_rustup_init_url_stays_on_artifactory_archive(helper, target, filename):
+    url = helper.rustup_init_url(target)
+    assert url == f"{helper.RUSTUP_ARCHIVE_PREFIX}{target}/{filename}"
+    parsed = helper.urlparse(url)
+    assert parsed.scheme == "https"
+    assert parsed.netloc == helper.ARTIFACTORY_HOST
+    assert parsed.path.startswith(
+        f"/artifactory/{helper.RUSTUP_VIRTUAL_REPO}/rustup/archive/"
+        f"{helper.RUSTUP_VERSION}/"
+    )
+    helper.assert_archive_url(url)
+
+
+def test_windows_x64_url_matches_artifactory_archive(helper):
+    assert helper.rustup_init_url("x86_64-pc-windows-msvc") == (
+        "https://artifactory.ci1.us-west-2.aws-dev.app.snowflake.com/artifactory/"
+        "development-static.rust-lang.org-virtual/rustup/archive/1.29.1/"
+        "x86_64-pc-windows-msvc/rustup-init.exe"
+    )
 
 
 def test_verify_sha256_accepts_matching_file(helper, tmp_path):
@@ -106,10 +136,21 @@ def test_verify_sha256_rejects_mismatch_and_empty(helper, tmp_path):
     "url",
     [
         "https://example.invalid/rustup-init",
-        "http://static.rust-lang.org/rustup/archive/1.29.1/x86_64-unknown-linux-gnu/rustup-init",
-        "https://static.rust-lang.org/rustup/archive/1.29.1/../../other/rustup-init",
-        "https://static.rust-lang.org/rustup/archive/1.29.1/x86_64-unknown-linux-gnu/rustup-init?x=1",
-        "https://static.rust-lang.org/rustup/archive/1.29.1/not-a-target/rustup-init",
+        "https://static.rust-lang.org/rustup/archive/1.29.1/x86_64-unknown-linux-gnu/rustup-init",
+        _ARTIFACTORY_LINUX.replace("https://", "http://", 1),
+        (
+            "https://artifactory.ci1.us-west-2.aws-dev.app.snowflake.com/artifactory/"
+            "development-static.rust-lang.org-virtual/rustup/archive/1.29.1/"
+            "../../other/rustup-init"
+        ),
+        f"{_ARTIFACTORY_LINUX}?x=1",
+        f"{_ARTIFACTORY_LINUX}#frag",
+        _ARTIFACTORY_LINUX.replace("x86_64-unknown-linux-gnu", "not-a-target", 1),
+        _ARTIFACTORY_LINUX.rsplit("/", 1)[0] + "/not-rustup-init",
+        _ARTIFACTORY_LINUX.replace(
+            "development-static.rust-lang.org-virtual", "development-pypi-virtual", 1
+        ),
+        _ARTIFACTORY_LINUX.replace("/1.29.1/", "/1.29.0/", 1),
     ],
 )
 def test_assert_archive_url_rejects_unpinned_locations(helper, url):
@@ -119,6 +160,7 @@ def test_assert_archive_url_rejects_unpinned_locations(helper, url):
 
 def test_assert_archive_url_accepts_pinned_artifact(helper):
     helper.assert_archive_url(helper.rustup_init_url("x86_64-unknown-linux-gnu"))
+    helper.assert_archive_url(helper.rustup_init_url("x86_64-pc-windows-msvc"))
 
 
 def test_download_https_rejects_non_archive_url(helper, tmp_path):
