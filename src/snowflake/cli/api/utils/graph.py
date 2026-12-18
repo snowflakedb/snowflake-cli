@@ -75,17 +75,23 @@ class Graph(Generic[T]):
             return
 
         nodes_status[node.key] = VisitStatus.VISITING
-        for neighbor_node in node.neighbors:
-            if nodes_status.get(neighbor_node.key) == VisitStatus.VISITING:
-                on_cycle_action(node)
-            else:
-                Graph._dfs_visit(
-                    nodes_status, neighbor_node, visit_action, on_cycle_action
-                )
+        # Keep each unfinished neighbor iterator so callbacks retain DFS postorder.
+        stack = [(node, iter(node.neighbors))]
+        while stack:
+            current, neighbors = stack[-1]
+            neighbor = next(neighbors, None)
+            if neighbor is None:
+                visit_action(current)
+                nodes_status[current.key] = VisitStatus.VISITED
+                stack.pop()
+                continue
 
-        visit_action(node)
-
-        nodes_status[node.key] = VisitStatus.VISITED
+            status = nodes_status.get(neighbor.key)
+            if status == VisitStatus.VISITING:
+                on_cycle_action(current)
+            elif status is None:
+                nodes_status[neighbor.key] = VisitStatus.VISITING
+                stack.append((neighbor, iter(neighbor.neighbors)))
 
     def dfs(
         self,
