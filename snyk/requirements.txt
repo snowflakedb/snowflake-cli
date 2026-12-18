@@ -37,8 +37,8 @@ pluggy==1.6.0
 prompt-toolkit==3.0.51
 protobuf==5.29.6
 pycparser==2.22 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
-pydantic==2.12.5
-pydantic-core==2.41.5
+pydantic==2.14.4
+pydantic-core==2.50.5
 pygments==2.19.2
 pyjwt==2.10.1
 pyopenssl==26.0.0
@@ -46,7 +46,7 @@ python-dateutil==2.9.0.post0
 python-dotenv==1.2.2
 pytz==2025.2
 pywin32-ctypes==0.2.3 ; sys_platform == 'win32'
-pyyaml==6.0.3
+pyyaml==6.0.4
 requests==2.33.0
 requirements-parser==0.13.0
 rich==14.0.0
@@ -62,8 +62,8 @@ snowflake-snowpark-python==1.53.0
 sortedcontainers==2.4.0
 tomlkit==0.15.1
 typer==0.17.3
-typing-extensions==4.14.1
-typing-inspection==0.4.2
+typing-extensions==4.16.0
+typing-inspection==0.4.5
 tzdata==2025.2 ; sys_platform == 'win32'
 tzlocal==5.3.1
 urllib3==2.6.3

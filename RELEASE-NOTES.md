@@ -26,6 +26,8 @@
 * Added support for Python 3.14.
 * `snow dbt execute` lets Snowflake decide which dbt commands it accepts, instead of checking against a list kept in the CLI. A command Snowflake doesn't support still fails as a usage error with exit code 2, but the CLI now needs a connection to find that out.
 * `snow dbt deploy` uploads a project-root `.dbtignore` file so the server-side dbt parse can apply it, including `!` negation. Other files and folders whose names start with a dot are still not uploaded. Pass `--exclude .dbtignore` to leave the file out of the upload.
+* Upgraded PyYAML from 6.0.3 to 6.0.4.
+* Upgraded pydantic from 2.12.5 to 2.14.4.
 
 
 # v3.36.0
