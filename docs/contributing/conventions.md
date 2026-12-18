@@ -173,7 +173,12 @@ cc.step(f"Object name: {server_response['name']}")
 
 # CORRECT
 from snowflake.cli.api.sanitizers import sanitize_for_terminal
+from rich.markup import escape
+
 cc.step(f"Object name: {sanitize_for_terminal(server_response['name'])}")
+# When Rich escape() is also needed, sanitize first. The sanitizer strips
+# backslashes that escape() just added, so the reverse order can raise MarkupError.
+escaped = escape(sanitize_for_terminal(path))
 ```
 
 ## Error handling

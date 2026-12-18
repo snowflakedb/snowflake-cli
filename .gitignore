@@ -28,6 +28,9 @@ plans/
 .cursor/mcp.json
 .mcp.json
 .ai/review/**/*.json
+.ai/auton/runs/
+.ai/auton/config.toml
+.ai/auton/.env
 /tests/logs/snowflake-cli.log
 
 # mission-ops artifacts
