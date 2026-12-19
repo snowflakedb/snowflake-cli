@@ -13,7 +13,9 @@
 # limitations under the License.
 import datetime
 import os
+import re
 import shutil
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
@@ -25,8 +27,11 @@ from snowflake.cli._plugins.dbt.constants import (
     ENV_FILENAME,
     PROFILES_FILENAME,
 )
+from snowflake.cli.api.feature_flags import FeatureFlag
 from snowflake.cli.api.identifiers import FQN
 from snowflake.cli.api.utils.types import try_cast_to_bool
+
+from tests_common.feature_flag_utils import with_feature_flags
 
 
 def _setup_dbt_profile(root_dir: Path, snowflake_session):
@@ -249,6 +254,82 @@ def test_deploy_and_execute(
         )
         assert len(result.json) == 1, result.json
         assert result.json[0]["COUNT"] == 1, result.json[0]
+
+
+_FOLLOW_HINT = "--follow in another session"
+
+
+def _log_lines(text: str) -> list[str]:
+    """The non-empty lines of a log, which a spinner or a trailing newline can pad."""
+    return [line for line in text.splitlines() if line.strip()]
+
+
+# The server's dbt log endpoint is on only on QA deployments; elsewhere it answers 404.
+@pytest.mark.qa_only
+@pytest.mark.integration
+def test_execute_streams_the_runs_log(
+    runner,
+    snowflake_session,
+    test_database,
+    project_directory,
+):
+    with project_directory("dbt_project") as root_dir, with_feature_flags(
+        {FeatureFlag.ENABLE_DBT_LOGS: True}
+    ):
+        ts = int(datetime.datetime.now().timestamp())
+        name = f"dbt_project_{ts}"
+        _setup_dbt_profile(root_dir, snowflake_session)
+        result = runner.invoke_with_connection_json(["dbt", "deploy", name])
+        assert result.exit_code == 0, result.output
+
+        result = runner.invoke_passthrough_with_connection(
+            args=["dbt", "execute"],
+            passthrough_args=[name, "run"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Done. PASS=2 WARN=0 ERROR=0 SKIP=0 TOTAL=2" in result.output
+        assert "Stopped showing the log" not in result.output
+        query_id = re.search(r"dbt query id: (\S+)\.", result.output).group(1)
+        hint_end = result.output.index(_FOLLOW_HINT) + len(_FOLLOW_HINT)
+        streamed = _log_lines(result.output[hint_end:])
+
+        # The log printed while the run went on is the run's whole log, which
+        # --follow returns at once for a run that finished.
+        full_log = runner.invoke_with_connection(["dbt", "logs", query_id, "--follow"])
+        assert full_log.exit_code == 0, full_log.output
+        assert streamed == _log_lines(full_log.output)
+
+        result = runner.invoke_with_connection_json(
+            ["sql", "-q", "select count(*) as COUNT from my_second_dbt_model;"]
+        )
+        assert result.json[0]["COUNT"] == 1, result.json
+
+
+@pytest.mark.integration
+def test_execute_of_a_missing_project_fails_fast_with_its_error(
+    runner,
+    test_database,
+):
+    name = f"no_such_dbt_project_{int(datetime.datetime.now().timestamp())}"
+    with with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True}):
+        started = time.monotonic()
+        result = runner.invoke_passthrough_with_connection(
+            args=["dbt", "execute"],
+            passthrough_args=[name, "run"],
+        )
+        elapsed = time.monotonic() - started
+
+    assert result.exit_code == 1, result.output
+    # Not left waiting for a log that a run which never started cannot have.
+    assert "Stopped showing the log" not in result.output
+    assert elapsed < 20, f"took {elapsed:.0f}s"
+    # The error keeps its SQLSTATE and query ID, as without the live log.
+    assert re.search(r"\d{6} \([0-9A-Z]{5}\)", result.output), result.output
+    # A driver that runs the submit synchronously fails it before the hint.
+    if hint := re.search(r"dbt query id: (\S+)\.", result.output):
+        query_id = hint.group(1)
+        assert query_id in result.output.split(_FOLLOW_HINT, 1)[1], result.output
 
 
 @pytest.mark.integration

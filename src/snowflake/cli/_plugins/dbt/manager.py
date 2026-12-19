@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -51,6 +52,10 @@ from snowflake.connector.cursor import SnowflakeCursor
 from snowflake.connector.errors import ProgrammingError
 
 DBT_ENV_SECRET_PREFIX = "DBT_ENV_SECRET_"
+# How often an execution started asynchronously is checked for its result: soon
+# at first, then less often for a long run.
+_RESULT_POLL_INITIAL_SECONDS = 0.5
+_RESULT_POLL_MAX_SECONDS = 5
 _ENV_VAR_KEY_PREFIX = "DBT_"
 _ENV_VAR_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -874,10 +879,37 @@ class DBTManager(SqlExecutionMixin):
         return DbtRunLogsClient(self._conn).read(query_id)
 
     def follow_run_log(
-        self, query_id: str, from_offset: Optional[str]
+        self, query_id: str, from_offset: Optional[str], wait_for_run: bool = False
     ) -> Iterator[str]:
-        """Yields the log of the dbt project execution ``query_id`` line by line until it ends."""
-        return DbtRunLogsClient(self._conn).follow(query_id, from_offset)
+        """Yields the log of the dbt project execution ``query_id`` line by line until it ends.
+
+        ``wait_for_run`` waits for a run that was just started to be found.
+        """
+        return DbtRunLogsClient(self._conn).follow(
+            query_id, from_offset, wait_for_run=wait_for_run
+        )
+
+    def wait_for_result(self, query_id: str) -> SnowflakeCursor:
+        """Waits for the query ``query_id``, started asynchronously, and returns its result.
+
+        Raises:
+            ProgrammingError: if the query failed.
+        """
+        delay = _RESULT_POLL_INITIAL_SECONDS
+        while self._conn.is_still_running(self._conn.get_query_status(query_id)):
+            time.sleep(delay)
+            delay = min(delay * 2, _RESULT_POLL_MAX_SECONDS)
+        cursor = self._conn.cursor()
+        cursor.query_result(query_id)
+        return cursor
+
+    def cancel(self, query_id: str) -> SnowflakeCursor:
+        """Cancels the query ``query_id``, such as a dbt run started asynchronously."""
+        if not query_id:
+            raise CliError("Query ID is required.")
+        return self.execute_query_with_params(
+            "SELECT SYSTEM$CANCEL_QUERY(?)", (query_id,)
+        )
 
     @span("cmd.dbt.execute.process")
     def execute(

@@ -102,6 +102,10 @@ class DbtRunLogError(CliError):
         self.errno = errno
 
 
+class RunEndedWithoutLogError(CliError):
+    """The run ended before its log could be found, such as a run that failed to compile."""
+
+
 class _LineAssembler:
     """Turns log bytes, which can split a line anywhere, into whole lines."""
 
@@ -139,6 +143,7 @@ class DbtRunLogsClient:
         connection: SnowflakeConnection,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        self._conn = connection
         self._rest = connection.rest
         self._sleep = sleep
 
@@ -161,7 +166,9 @@ class DbtRunLogsClient:
                 _raise_for_status(response, query_id)
                 return response.text
 
-    def follow(self, query_id: str, from_offset: Optional[str]) -> Iterator[str]:
+    def follow(
+        self, query_id: str, from_offset: Optional[str], wait_for_run: bool = False
+    ) -> Iterator[str]:
         """Yields the log of a run line by line until the run ends.
 
         An ongoing run's log is streamed, from ``from_offset`` if given: a byte
@@ -181,6 +188,10 @@ class DbtRunLogsClient:
         else:
             last_event_id = from_offset
         failures = 0
+
+        # it's possible after submission, we might need to wait for XP to begin exec
+        # of dbt, in that case, logs obviously won't be available yet
+        found = False
         while True:
             received_any = False
             try:
@@ -217,11 +228,28 @@ class DbtRunLogsClient:
                         lines,
                     )
                     continue
+                if (
+                    response.status_code == 404
+                    and wait_for_run
+                    and not found
+                    and failures + 1 < _MAX_CONSECUTIVE_FAILURES
+                ):
+                    if not self._conn.is_still_running(
+                        self._conn.get_query_status(query_id)
+                    ):
+                        raise RunEndedWithoutLogError(
+                            f"dbt run {sanitize_for_terminal(query_id)} ended "
+                            "before its log could be found."
+                        )
+                    failures += 1
+                    self._sleep(2**failures)
+                    continue
                 _raise_for_status(
                     response,
                     query_id,
                     resuming=last_event_id is not None or bool(offset),
                 )
+                found = True
 
                 if not _content_type(response).startswith(_EVENT_STREAM):
                     yield from lines.feed(response.content)

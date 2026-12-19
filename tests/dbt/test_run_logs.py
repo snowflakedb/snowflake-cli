@@ -16,18 +16,23 @@ from __future__ import annotations
 
 import base64
 import json
+import signal
 from typing import Dict, List, Optional
 from unittest import mock
 
 import pytest
 import requests
+from snowflake.cli._plugins.dbt.constants import OUTPUT_COLUMN_NAME, RESULT_COLUMN_NAME
+from snowflake.cli._plugins.dbt.manager import DBTManager
 from snowflake.cli._plugins.dbt.run_logs import (
     DbtRunLogsClient,
+    RunEndedWithoutLogError,
     ServerSentEvent,
     parse_server_sent_events,
 )
 from snowflake.cli.api.exceptions import CliError
 from snowflake.cli.api.feature_flags import FeatureFlag
+from snowflake.connector.errors import ProgrammingError
 
 from tests_common.feature_flag_utils import with_feature_flags
 
@@ -122,6 +127,7 @@ def connection():
     conn = mock.Mock()
     conn.rest.server_url = SERVER_URL
     conn.rest.token = "session-token"
+    conn.is_still_running.return_value = True
     return conn
 
 
@@ -572,6 +578,79 @@ class TestFollow:
         # Five failures in a row: four waits between them, then it gives up.
         assert [c.args[0] for c in sleep.call_args_list] == [2, 4, 8, 16]
 
+    def test_waits_for_a_run_it_started_to_be_found(self, connection, sleep, mock_get):
+        mock_get.side_effect = [
+            error_response(404, message="not found"),
+            error_response(404, message="not found"),
+            stream_response(log_event(b"ok\n", 3), ("done", "", 3)),
+        ]
+
+        lines = list(
+            client(connection, sleep).follow(
+                QUERY_ID, from_offset=None, wait_for_run=True
+            )
+        )
+
+        assert lines == ["ok"]
+        assert [c.args[0] for c in sleep.call_args_list] == [2, 4]
+
+    def test_a_run_it_started_that_is_never_found_stops_with_the_server_message(
+        self, connection, sleep, mock_get
+    ):
+        mock_get.return_value = error_response(404, message="Run not found.")
+
+        with pytest.raises(CliError, match="Run not found."):
+            list(
+                client(connection, sleep).follow(
+                    QUERY_ID, from_offset=None, wait_for_run=True
+                )
+            )
+        # Five tries: four waits between them.
+        assert [c.args[0] for c in sleep.call_args_list] == [2, 4, 8, 16]
+
+    def test_a_run_it_started_that_already_ended_is_not_waited_for(
+        self, connection, sleep, mock_get
+    ):
+        mock_get.return_value = error_response(404, message="Run not found.")
+        connection.get_query_status.return_value = "FAILED_WITH_ERROR"
+        connection.is_still_running.return_value = False
+
+        with pytest.raises(RunEndedWithoutLogError, match=f"dbt run {QUERY_ID} ended"):
+            list(
+                client(connection, sleep).follow(
+                    QUERY_ID, from_offset=None, wait_for_run=True
+                )
+            )
+        assert mock_get.call_count == 1
+        connection.is_still_running.assert_called_once_with("FAILED_WITH_ERROR")
+        sleep.assert_not_called()
+
+    def test_a_run_not_found_is_not_waited_for_unless_asked(
+        self, connection, sleep, mock_get
+    ):
+        mock_get.return_value = error_response(404, message="Run not found.")
+
+        with pytest.raises(CliError, match="Run not found."):
+            list(client(connection, sleep).follow(QUERY_ID, from_offset=None))
+        sleep.assert_not_called()
+
+    def test_a_run_not_found_after_it_was_found_is_not_waited_for(
+        self, connection, sleep, mock_get
+    ):
+        mock_get.side_effect = [
+            stream_response(log_event(b"one\n", 4)),
+            error_response(404, message="Run not found."),
+        ]
+
+        stream = client(connection, sleep).follow(
+            QUERY_ID, from_offset=None, wait_for_run=True
+        )
+
+        assert next(stream) == "one"
+        with pytest.raises(CliError, match="Run not found."):
+            next(stream)
+        sleep.assert_not_called()
+
     def test_resumes_from_an_event_id(self, connection, sleep, mock_get):
         event_id = cursor("1", 9)
         mock_get.return_value = stream_response(("done", "", event_id))
@@ -622,3 +701,615 @@ class TestLogsCommand:
 
         assert result.exit_code != 0
         assert "must not be negative" in result.output
+
+
+EXECUTE = ["dbt", "execute", "pipeline_name", "run"]
+FOLLOW_HINT = (
+    f"dbt query id: {QUERY_ID}.\n"
+    f"You can run snow dbt logs {QUERY_ID} --follow in another session\n"
+)
+
+
+@pytest.fixture
+def mock_execute():
+    with mock.patch(
+        "snowflake.cli._plugins.dbt.commands.DBTManager.execute"
+    ) as execute:
+        execute.return_value.sfqid = QUERY_ID
+        yield execute
+
+
+@pytest.fixture
+def mock_follow():
+    with mock.patch(
+        "snowflake.cli._plugins.dbt.commands.DBTManager.follow_run_log"
+    ) as follow:
+        yield follow
+
+
+@pytest.fixture
+def mock_wait_for_result():
+    with mock.patch(
+        "snowflake.cli._plugins.dbt.commands.DBTManager.wait_for_result"
+    ) as wait:
+        yield wait
+
+
+@pytest.fixture
+def mock_warning():
+    with mock.patch(
+        "snowflake.cli._plugins.dbt.commands.cli_console.stderr_warning"
+    ) as warning:
+        yield warning
+
+
+@pytest.fixture
+def mock_raw_line():
+    with mock.patch("snowflake.cli._plugins.dbt.commands.write_raw_line") as write:
+        yield write
+
+
+@pytest.fixture
+def mock_cancel():
+    with mock.patch("snowflake.cli._plugins.dbt.commands.DBTManager.cancel") as cancel:
+        yield cancel
+
+
+def interrupt(*_args, **_kwargs):
+    signal.raise_signal(signal.SIGINT)
+
+
+def outcome(mock_cursor, success: bool, output: str = "dbt output"):
+    return mock_cursor(
+        rows=[(success, output)], columns=[RESULT_COLUMN_NAME, OUTPUT_COLUMN_NAME]
+    )
+
+
+def failing_log(*lines: str, error: Exception):
+    yield from lines
+    raise error
+
+
+class TestExecuteWithLiveLog:
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_prints_the_log_as_it_runs_instead_of_the_output(
+        self,
+        mock_connect,
+        runner,
+        mock_cursor,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_warning,
+    ):
+        mock_follow.return_value = iter(["line 1", "line 2"])
+        mock_wait_for_result.return_value = outcome(mock_cursor, True)
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code == 0, result.output
+        # The hint comes first, so it shows before a long run's log.
+        assert result.output == FOLLOW_HINT + "line 1\nline 2\n"
+        # Submitted asynchronously, so the log can be read while it runs.
+        assert mock_execute.call_args.args[2] is True
+        mock_follow.assert_called_once_with(QUERY_ID, None, wait_for_run=True)
+        mock_wait_for_result.assert_called_once_with(QUERY_ID)
+        mock_warning.assert_not_called()
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_failed_run_whose_log_was_printed_points_at_the_log(
+        self,
+        mock_connect,
+        runner,
+        mock_cursor,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_warning,
+    ):
+        mock_follow.return_value = iter(["line 1"])
+        mock_wait_for_result.return_value = outcome(mock_cursor, False, "dbt failed")
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code == 1
+        assert result.output.startswith(FOLLOW_HINT + "line 1\n")
+        assert "dbt run failed. See the log above" in result.output
+        assert "dbt failed" not in result.output
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(CliError("Lost the log stream."), id="stream-lost"),
+            pytest.param(ValueError("bad event"), id="unexpected"),
+        ],
+    )
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_log_that_fails_warns_and_prints_the_output_when_the_run_finishes(
+        self,
+        mock_connect,
+        runner,
+        mock_cursor,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_warning,
+        error,
+    ):
+        mock_follow.return_value = failing_log("line 1", error=error)
+        mock_wait_for_result.return_value = outcome(mock_cursor, True)
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code == 0, result.output
+        assert result.output.removeprefix(FOLLOW_HINT).split() == [
+            "line",
+            "1",
+            "dbt",
+            "output",
+        ]
+        mock_warning.assert_called_once()
+        warning = mock_warning.call_args.args[0]
+        assert f"Stopped showing the log of dbt run {QUERY_ID}" in warning
+        assert str(error).rstrip(".") in warning
+        mock_wait_for_result.assert_called_once_with(QUERY_ID)
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_failed_run_whose_log_failed_shows_its_output(
+        self,
+        mock_connect,
+        runner,
+        mock_cursor,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_warning,
+    ):
+        mock_follow.return_value = failing_log(error=CliError("Run not found."))
+        mock_wait_for_result.return_value = outcome(mock_cursor, False, "dbt failed")
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code == 1
+        assert "dbt failed" in result.output
+        mock_warning.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "success, expected",
+        [pytest.param(True, "dbt output", id="success"), (False, "dbt failed")],
+    )
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_empty_log_shows_the_run_output_instead(
+        self,
+        mock_connect,
+        runner,
+        mock_cursor,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_warning,
+        success,
+        expected,
+    ):
+        mock_follow.return_value = iter([])
+        mock_wait_for_result.return_value = outcome(mock_cursor, success, expected)
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code == (0 if success else 1), result.output
+        assert expected in result.output
+        assert "See the log above" not in result.output
+        mock_warning.assert_not_called()
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_unsupported_command_is_a_usage_error_as_without_the_log(
+        self,
+        mock_connect,
+        runner,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_warning,
+    ):
+        # An asynchronous run is rejected with its result, not when submitted.
+        mock_follow.return_value = failing_log(error=RunEndedWithoutLogError("ended"))
+        mock_wait_for_result.side_effect = ProgrammingError(
+            msg="DBT command init is not supported.",
+            errno=513300,
+            sqlstate="0A000",
+            sfqid=QUERY_ID,
+        )
+
+        result = runner.invoke(["dbt", "execute", "pipeline_name", "init"])
+
+        assert result.exit_code == 2, result.output
+        assert "For the commands Snowflake supports, see" in result.output
+        mock_warning.assert_not_called()
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_command_with_rich_markup_does_not_break_the_spinner(
+        self,
+        mock_connect,
+        runner,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+    ):
+        mock_follow.return_value = failing_log(error=RunEndedWithoutLogError("ended"))
+        mock_wait_for_result.side_effect = ProgrammingError(
+            msg="DBT command [/x] is not supported.",
+            errno=513300,
+            sqlstate="0A000",
+            sfqid=QUERY_ID,
+        )
+
+        result = runner.invoke(["dbt", "execute", "pipeline_name", "[/x]"])
+
+        assert result.exit_code == 2, result.output
+        assert "An unexpected exception occurred" not in result.output
+        assert "For the commands Snowflake supports, see" in result.output
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_run_that_ended_before_its_log_shows_its_error_without_a_warning(
+        self,
+        mock_connect,
+        runner,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_warning,
+    ):
+        mock_follow.return_value = failing_log(error=RunEndedWithoutLogError("ended"))
+        mock_wait_for_result.side_effect = ProgrammingError(
+            msg="DBT Project 'X' does not exist.",
+            errno=2003,
+            sqlstate="02000",
+            sfqid=QUERY_ID,
+        )
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code == 1
+        assert f"002003 (02000): {QUERY_ID}: DBT Project 'X'" in result.output
+        mock_warning.assert_not_called()
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_run_that_ended_before_its_log_prints_its_output(
+        self,
+        mock_connect,
+        runner,
+        mock_cursor,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_warning,
+    ):
+        mock_follow.return_value = failing_log(error=RunEndedWithoutLogError("ended"))
+        mock_wait_for_result.return_value = outcome(mock_cursor, True)
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code == 0, result.output
+        assert result.output.startswith(FOLLOW_HINT)
+        assert result.output.removeprefix(FOLLOW_HINT).strip() == "dbt output"
+        mock_warning.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            pytest.param(
+                ["dbt", "execute", "--format", "json", "pipeline_name", "run"],
+                id="json",
+            ),
+            pytest.param(
+                ["dbt", "execute", "--run-async", "pipeline_name", "run"], id="async"
+            ),
+        ],
+    )
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_json_output_and_async_runs_do_not_stream(
+        self, mock_connect, runner, mock_cursor, mock_follow, args
+    ):
+        mock_connect.mocked_ctx.cs = outcome(mock_cursor, True)
+
+        result = runner.invoke(args)
+
+        assert result.exit_code == 0, result.output
+        mock_follow.assert_not_called()
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_json_output_says_why_in_the_debug_log(
+        self, mock_connect, runner, mock_cursor
+    ):
+        mock_connect.mocked_ctx.cs = outcome(mock_cursor, True)
+
+        with mock.patch("snowflake.cli._plugins.dbt.commands.log") as log:
+            result = runner.invoke(
+                ["dbt", "execute", "--format", "json", "pipeline_name", "run"]
+            )
+
+        assert result.exit_code == 0, result.output
+        log.debug.assert_any_call(
+            "Not printing the dbt log: the %s format prints only the result", "JSON"
+        )
+
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_async_run_points_at_its_log_only_with_the_flag(
+        self, mock_connect, runner, mock_cursor, flag
+    ):
+        mock_connect.mocked_ctx.cs = outcome(mock_cursor, True)
+
+        with with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: flag}):
+            result = runner.invoke(
+                ["dbt", "execute", "--run-async", "pipeline_name", "run"]
+            )
+
+        assert result.exit_code == 0, result.output
+        assert result.output.startswith("Command submitted")
+        assert ("--follow to stream its log" in result.output) is flag
+
+    def test_without_the_flag_the_run_is_not_streamed(
+        self, mock_connect, runner, mock_cursor, mock_follow
+    ):
+        mock_connect.mocked_ctx.cs = outcome(mock_cursor, True)
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code == 0, result.output
+        assert result.output.strip() == "dbt output"
+        assert mock_connect.mocked_ctx.kwargs[0]["_exec_async"] is False
+        mock_follow.assert_not_called()
+
+
+class TestCancelOnInterrupt:
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_during_the_stream_cancels_the_run(
+        self,
+        mock_connect,
+        runner,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_cancel,
+        mock_warning,
+    ):
+        mock_follow.side_effect = interrupt
+        reply = f"query [{QUERY_ID}] terminated."
+        mock_cancel.return_value.fetchone.return_value = (reply,)
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code != 0
+        mock_cancel.assert_called_once_with(QUERY_ID)
+        # Snowflake's reply says whether the run was cancelled or had ended.
+        mock_warning.assert_called_once_with(
+            f"Requested cancellation of dbt run {QUERY_ID}. Snowflake replied: {reply}"
+        )
+        mock_wait_for_result.assert_not_called()
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_between_log_lines_cancels_the_run(
+        self,
+        mock_connect,
+        runner,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_cancel,
+        mock_warning,
+    ):
+        def log_then_interrupt():
+            yield "line 1"
+            interrupt()
+            yield "line 2"
+
+        mock_follow.return_value = log_then_interrupt()
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code != 0
+        assert "line 2" not in result.output
+        mock_cancel.assert_called_once_with(QUERY_ID)
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_while_waiting_for_the_result_cancels_the_run(
+        self,
+        mock_connect,
+        runner,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_cancel,
+        mock_warning,
+    ):
+        mock_follow.return_value = iter(["line 1"])
+        mock_wait_for_result.side_effect = interrupt
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code != 0
+        mock_cancel.assert_called_once_with(QUERY_ID)
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_while_waiting_after_the_log_failed_cancels_the_run(
+        self,
+        mock_connect,
+        runner,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_cancel,
+        mock_warning,
+    ):
+        mock_follow.return_value = failing_log(error=CliError("Lost the log stream."))
+        mock_wait_for_result.side_effect = interrupt
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code != 0
+        mock_cancel.assert_called_once_with(QUERY_ID)
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_failed_cancel_warns_how_to_cancel_by_hand_and_still_exits(
+        self,
+        mock_connect,
+        runner,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_cancel,
+        mock_warning,
+        mock_raw_line,
+    ):
+        mock_follow.side_effect = interrupt
+        mock_cancel.side_effect = ProgrammingError("no privilege")
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code != 0
+        mock_raw_line.assert_called_once()
+        mock_warning.assert_not_called()
+        warning = mock_raw_line.call_args.args[0]
+        assert QUERY_ID in warning
+        assert f"SELECT SYSTEM$CANCEL_QUERY('{QUERY_ID}')" in warning
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_failed_cancel_warns_even_when_silent(
+        self,
+        mock_connect,
+        runner,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_cancel,
+        mock_raw_line,
+    ):
+        mock_follow.side_effect = interrupt
+        mock_cancel.side_effect = ProgrammingError("no privilege")
+
+        result = runner.invoke(["dbt", "execute", "--silent", "pipeline_name", "run"])
+
+        assert result.exit_code != 0
+        mock_raw_line.assert_called_once()
+        assert QUERY_ID in mock_raw_line.call_args.args[0]
+
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_second_interrupt_exits_without_waiting_for_the_cancel(
+        self,
+        mock_connect,
+        runner,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_cancel,
+        mock_warning,
+    ):
+        mock_follow.side_effect = interrupt
+        mock_cancel.side_effect = interrupt
+
+        result = runner.invoke(EXECUTE)
+
+        assert result.exit_code != 0
+        mock_cancel.assert_called_once_with(QUERY_ID)
+        mock_warning.assert_not_called()
+
+    @pytest.mark.parametrize("error", [None, CliError("Lost the log stream.")])
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_restores_the_previous_handler(
+        self,
+        mock_connect,
+        runner,
+        mock_cursor,
+        mock_execute,
+        mock_follow,
+        mock_wait_for_result,
+        mock_cancel,
+        error,
+    ):
+        before = signal.getsignal(signal.SIGINT)
+        mock_follow.return_value = failing_log("line 1", error=error or ValueError())
+        mock_wait_for_result.return_value = outcome(mock_cursor, True)
+        runner.invoke(EXECUTE)
+        assert signal.getsignal(signal.SIGINT) is before
+
+        mock_follow.side_effect = interrupt
+        runner.invoke(EXECUTE)
+        assert signal.getsignal(signal.SIGINT) is before
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            pytest.param(
+                ["dbt", "execute", "--format", "json", "pipeline_name", "run"],
+                id="json",
+            ),
+            pytest.param(
+                ["dbt", "execute", "--run-async", "pipeline_name", "run"], id="async"
+            ),
+        ],
+    )
+    @with_feature_flags({FeatureFlag.ENABLE_DBT_LOGS: True})
+    def test_no_handler_for_json_output_and_async_runs(
+        self, mock_connect, runner, mock_cursor, mock_cancel, args
+    ):
+        mock_connect.mocked_ctx.cs = outcome(mock_cursor, True)
+        seen = []
+        with mock.patch(
+            "snowflake.cli._plugins.dbt.commands.signal.signal",
+            side_effect=lambda *a: seen.append(a),
+        ):
+            result = runner.invoke(args)
+
+        assert result.exit_code == 0, result.output
+        assert seen == []
+
+    def test_no_handler_without_the_flag(
+        self, mock_connect, runner, mock_cursor, mock_cancel
+    ):
+        mock_connect.mocked_ctx.cs = outcome(mock_cursor, True)
+        with mock.patch("snowflake.cli._plugins.dbt.commands.signal.signal") as sig:
+            result = runner.invoke(EXECUTE)
+
+        assert result.exit_code == 0, result.output
+        sig.assert_not_called()
+
+
+class TestCancel:
+    def test_cancels_the_query_with_a_bound_id(self):
+        with mock.patch.object(DBTManager, "execute_query_with_params") as execute:
+            result = DBTManager(connection=mock.Mock()).cancel(QUERY_ID)
+
+        assert result is execute.return_value
+        execute.assert_called_once_with("SELECT SYSTEM$CANCEL_QUERY(?)", (QUERY_ID,))
+
+    def test_requires_a_query_id(self):
+        with pytest.raises(CliError, match="Query ID is required"):
+            DBTManager(connection=mock.Mock()).cancel("")
+
+
+class TestWaitForResult:
+    @mock.patch("snowflake.cli._plugins.dbt.manager.time.sleep")
+    def test_waits_until_the_run_ends_then_reads_its_result(self, mock_sleep):
+        conn = mock.Mock()
+        conn.get_query_status.side_effect = ["RUNNING", "RUNNING", "RUNNING", "SUCCESS"]
+        conn.is_still_running.side_effect = lambda status: status == "RUNNING"
+
+        result = DBTManager(connection=conn).wait_for_result(QUERY_ID)
+
+        assert result is conn.cursor.return_value
+        result.query_result.assert_called_once_with(QUERY_ID)
+        # Soon at first, then less often.
+        assert [c.args[0] for c in mock_sleep.call_args_list] == [0.5, 1, 2]
+
+    @mock.patch("snowflake.cli._plugins.dbt.manager.time.sleep")
+    def test_a_failed_run_raises_its_error(self, mock_sleep):
+        conn = mock.Mock()
+        conn.get_query_status.return_value = "FAILED_WITH_ERROR"
+        conn.is_still_running.return_value = False
+        conn.cursor.return_value.query_result.side_effect = ProgrammingError("boom")
+
+        with pytest.raises(ProgrammingError, match="boom"):
+            DBTManager(connection=conn).wait_for_result(QUERY_ID)
+        # The result, not the status, carries the error's SQLSTATE and query ID.
+        conn.get_query_status_throw_if_error.assert_not_called()
+        conn.cursor.return_value.query_result.assert_called_once_with(QUERY_ID)

@@ -18,7 +18,9 @@ import inspect
 import json
 import logging
 import os
-from typing import Optional, get_type_hints
+import signal
+from contextlib import contextmanager
+from typing import Generator, Optional, get_type_hints
 
 import click
 import typer
@@ -37,6 +39,7 @@ from snowflake.cli._plugins.dbt.manager import (
     DBTManager,
     _reject_control_chars,
 )
+from snowflake.cli._plugins.dbt.run_logs import RunEndedWithoutLogError
 from snowflake.cli._plugins.object.command_aliases import add_object_command_aliases
 from snowflake.cli._plugins.object.commands import scope_option
 from snowflake.cli._plugins.stage.commands import copy as stage_copy
@@ -55,7 +58,7 @@ from snowflake.cli.api.commands.decorators import global_options_with_connection
 from snowflake.cli.api.commands.flags import identifier_argument, like_option
 from snowflake.cli.api.commands.overrideable_parameter import OverrideableOption
 from snowflake.cli.api.commands.snow_typer import SnowTyperFactory, SortedTyperGroup
-from snowflake.cli.api.console.console import cli_console
+from snowflake.cli.api.console.console import cli_console, write_raw_line
 from snowflake.cli.api.constants import ObjectType
 from snowflake.cli.api.errno import DBT_UNSUPPORTED_COMMAND
 from snowflake.cli.api.exceptions import (
@@ -65,6 +68,7 @@ from snowflake.cli.api.exceptions import (
 )
 from snowflake.cli.api.feature_flags import FeatureFlag
 from snowflake.cli.api.identifiers import FQN
+from snowflake.cli.api.output.formats import OutputFormat
 from snowflake.cli.api.output.types import (
     CommandResult,
     MessageResult,
@@ -74,6 +78,7 @@ from snowflake.cli.api.output.types import (
 from snowflake.cli.api.sanitizers import sanitize_for_terminal
 from snowflake.cli.api.secure_path import SecurePath
 from snowflake.connector import DatabaseError
+from snowflake.connector.cursor import SnowflakeCursor
 
 app = SnowTyperFactory(
     name="dbt",
@@ -1199,7 +1204,13 @@ dbt_execute_app = SnowTyperFactory(
     help="Execute a dbt command on Snowflake. The command after the project "
     "name and everything following it are passed through to dbt and validated "
     "by Snowflake. For the commands Snowflake supports, see "
-    f"{SUPPORTED_COMMANDS_DOCS_URL}.",
+    f"{SUPPORTED_COMMANDS_DOCS_URL}."
+    + (
+        " In the TABLE and PLAIN formats, the dbt log is printed while the run "
+        "goes on. Other formats print only its result."
+        if FeatureFlag.ENABLE_DBT_LOGS.is_enabled()
+        else ""
+    ),
     subcommand_metavar="DBT_COMMAND",
     group_class=DbtExecuteGroup,
 )
@@ -1326,33 +1337,37 @@ def _dbt_execute(
         *dbt_cli_args,
     )
 
-    def run():
-        try:
+    def run(submit_async: bool = run_async):
+        with _unsupported_command_as_usage_error(ctx):
             return DBTManager().execute(
-                *execute_args,
+                dbt_command,
+                name,
+                submit_async,
+                *execute_args[3:],
                 use_shell_env_vars=use_shell_env_vars,
                 writeback=writeback,
                 imports=imports,
                 external_access_integrations=external_access_integrations,
             )
-        except DatabaseError as err:
-            # The server rejects unknown commands before running anything, so
-            # report them as a usage error (exit code 2), the same way a
-            # CLI-side check would.
-            if err.errno == DBT_UNSUPPORTED_COMMAND:
-                raise DbtUnsupportedCommandError(
-                    f"{sanitize_for_terminal(err.raw_msg)} For the commands Snowflake supports, see "
-                    f"{SUPPORTED_COMMANDS_DOCS_URL}.",
-                    ctx=ctx.parent,
-                ) from err
-            raise
 
     if run_async is True:
         result = run()
-        return MessageResult(
-            f"Command submitted. You can check the result with `snow sql -q \"select execution_status from table(information_schema.query_history_by_user()) where query_id in ('{result.sfqid}');\"`"
+        message = f"Command submitted. You can check the result with `snow sql -q \"select execution_status from table(information_schema.query_history_by_user()) where query_id in ('{result.sfqid}');\"`"
+        if FeatureFlag.ENABLE_DBT_LOGS.is_enabled():
+            message += f"\nYou can run snow dbt logs {result.sfqid} --follow to stream its log."
+        return MessageResult(message)
+
+    if _streams_live_log():
+        submitted = run(submit_async=True)
+        return StreamResult(
+            _execute_with_live_log(DBTManager(), submitted.sfqid, dbt_command, ctx)
         )
 
+    if FeatureFlag.ENABLE_DBT_LOGS.is_enabled():
+        log.debug(
+            "Not printing the dbt log: the %s format prints only the result",
+            get_cli_context().output_format.value,
+        )
     with cli_console.spinner() as spinner:
         spinner.add_task(
             description=f"Executing 'dbt {escape(sanitize_for_terminal(dbt_command))}'",
@@ -1382,3 +1397,157 @@ def _dbt_execute(
             return MessageResult(output)
         else:
             raise CliError(output)
+
+
+def _streams_live_log() -> bool:
+    """Whether a synchronous execution prints its log while it runs.
+
+    Only for output meant to be read, not for JSON or CSV.
+    """
+    return (
+        FeatureFlag.ENABLE_DBT_LOGS.is_enabled()
+        and get_cli_context().output_format
+        in (
+            OutputFormat.TABLE,
+            OutputFormat.PLAIN,
+        )
+    )
+
+
+@contextmanager
+def _cancel_run_on_sigint(dbt_manager: DBTManager, query_id: str):
+    """On Ctrl+C, cancels the run ``query_id``, then raises ``KeyboardInterrupt``.
+
+    A signal handler, like the connector's, since Ctrl+C can land anywhere,
+    including in a log read that blocks, or between the items of a generator.
+    A second Ctrl+C exits at once.
+    """
+
+    def handler(signum, frame):
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        _cancel_run(dbt_manager, query_id)
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGINT, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def _cancel_run(dbt_manager: DBTManager, query_id: str) -> None:
+    safe_id = sanitize_for_terminal(query_id)
+    try:
+        reply = dbt_manager.cancel(query_id).fetchone()[0]
+    except Exception:  # noqa: BLE001 — still exit on Ctrl+C
+        log.debug("Cancelling dbt run %s failed", query_id, exc_info=True)
+        write_raw_line(
+            f"Could not cancel dbt run {safe_id}, which may still be running. "
+            f"Cancel it with: SELECT SYSTEM$CANCEL_QUERY('{safe_id}');"
+        )
+        return
+    # The cancel takes effect asynchronously, and a run that already ended is
+    # not cancelled, so the reply is shown rather than a "cancelled".
+    cli_console.stderr_warning(
+        f"Requested cancellation of dbt run {safe_id}. "
+        f"Snowflake replied: {sanitize_for_terminal(str(reply))}"
+    )
+
+
+@contextmanager
+def _unsupported_command_as_usage_error(ctx: typer.Context):
+    """Reports a dbt command Snowflake rejects as a usage error (exit code 2).
+
+    The server rejects unknown commands before running anything, the same way
+    a CLI-side check would. An asynchronous run reports it with its result.
+    """
+    try:
+        yield
+    except DatabaseError as err:
+        if err.errno == DBT_UNSUPPORTED_COMMAND:
+            raise DbtUnsupportedCommandError(
+                f"{sanitize_for_terminal(err.raw_msg)} For the commands Snowflake supports, see "
+                f"{SUPPORTED_COMMANDS_DOCS_URL}.",
+                ctx=ctx.parent,
+            ) from err
+        raise
+
+
+def _execute_with_live_log(
+    dbt_manager: DBTManager, query_id: str, dbt_command: str, ctx: typer.Context
+) -> Generator[CommandResult, None, None]:
+    """Prints the log of the execution ``query_id`` as it runs, then its outcome.
+
+    The log is only a view of the run: if it fails, a warning says so and the
+    run's output is printed once it finishes, as without the log.
+
+    Ctrl+C cancels the run, which the connector only does while submitting it.
+    """
+    with _cancel_run_on_sigint(
+        dbt_manager, query_id
+    ), _unsupported_command_as_usage_error(ctx):
+        yield from _follow_run(dbt_manager, query_id, dbt_command)
+
+
+def _follow_run(
+    dbt_manager: DBTManager, query_id: str, dbt_command: str
+) -> Generator[CommandResult, None, None]:
+    cli_console.plain_message(
+        f"dbt query id: {query_id}.\nYou can run snow dbt logs {query_id} --follow in another session"
+    )
+    streamed = False
+    printed_any = False
+    try:
+        for line in dbt_manager.follow_run_log(query_id, None, wait_for_run=True):
+            printed_any = True
+            yield MessageResult(line)
+        # An empty log showed nothing, so the run's output is printed instead.
+        streamed = printed_any
+    except RunEndedWithoutLogError:
+        log.debug("dbt run %s ended before its log was found", query_id)
+    except Exception as error:  # noqa: BLE001 — the run goes on whatever its log does
+        log.debug("dbt run log of %s stopped", query_id, exc_info=True)
+        reason = str(error).rstrip(".")
+        cli_console.stderr_warning(
+            f"Stopped showing the log of dbt run {sanitize_for_terminal(query_id)}: "
+            f"{reason}. The run goes on, and its output is printed when it finishes."
+        )
+    if streamed:
+        is_success, _ = _execution_outcome(dbt_manager.wait_for_result(query_id))
+        if not is_success:
+            raise CliError(
+                f"dbt {sanitize_for_terminal(dbt_command)} failed. See the log above, "
+                "or print it with "
+                f"snow dbt logs {sanitize_for_terminal(query_id)}."
+            )
+        return
+    with cli_console.spinner() as spinner:
+        spinner.add_task(
+            description=f"Executing 'dbt {escape(sanitize_for_terminal(dbt_command))}'",
+            total=None,
+        )
+        is_success, output = _execution_outcome(dbt_manager.wait_for_result(query_id))
+    if not is_success:
+        raise CliError(output)
+    yield MessageResult(output)
+
+
+def _execution_outcome(result: SnowflakeCursor) -> tuple[object, str]:
+    """The success flag and the output of an execution's result."""
+    metrics = get_cli_context().metrics
+    with metrics.span("cmd.dbt.execute.fetch"):
+        try:
+            with metrics.span("cmd.dbt.execute.fetch.columns"):
+                columns = [column.name for column in result.description]
+                success_column_index = columns.index(RESULT_COLUMN_NAME)
+                stdout_column_index = columns.index(OUTPUT_COLUMN_NAME)
+        except ValueError:
+            raise CliError("Malformed server response")
+        try:
+            with metrics.span("cmd.dbt.execute.fetch.rows"):
+                return [
+                    (row[success_column_index], row[stdout_column_index])
+                    for row in result
+                ][-1]
+        except IndexError:
+            raise CliError("No data returned from server")
