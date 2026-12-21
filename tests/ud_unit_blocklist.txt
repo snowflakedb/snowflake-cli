@@ -71,6 +71,7 @@ tests/custom_images
 tests/cortex
 tests/feedback
 tests/postgres
+tests/skills
 tests/upgrade
 tests/test_assemble_channel.py
 tests/test_init.py
