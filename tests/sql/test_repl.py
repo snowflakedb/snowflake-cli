@@ -2039,8 +2039,8 @@ def test_repl_loop_drains_completion_telemetry_before_prompt():
     drain.assert_not_called()
 
 
-def _run_repl_with_options(runner, mock_cursor, *options):
-    prompts = iter(("select 1;", "exit"))
+def _run_repl_with_options(runner, mock_cursor, *options, inputs=("select 1;", "exit")):
+    prompts = iter(inputs)
     with mock.patch(
         "snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string",
         side_effect=lambda *args, **kwargs: [mock_cursor(rows=[("1",)], columns=["1"])],
@@ -2106,3 +2106,28 @@ def test_repl_option_timing_in_output_file_with_output_file_and_quiet(
     assert "no effect with -q" not in result.output
     assert "| 1 |" in contents
     assert ("Time Elapsed" in contents) is spooled_elapsed
+
+
+def test_repl_option_wrap_false_and_set_toggle(runner, mock_connect, mock_cursor):
+    result = _run_repl_with_options(
+        runner,
+        mock_cursor,
+        "-o",
+        "wrap=false",
+        inputs=("select 1;", "!set wrap=true", "select 1;", "exit"),
+    )
+    assert result.exit_code == 0, result.output
+    assert get_cli_context().wrap is True
+
+
+def test_repl_option_wrap_false_keeps_setting(runner, mock_connect, mock_cursor):
+    result = _run_repl_with_options(
+        runner,
+        mock_cursor,
+        "-o",
+        "wrap=false",
+        inputs=("select 1;", "!set wrap=", "exit"),
+    )
+    assert result.exit_code == 0, result.output
+    assert "Invalid value for wrap: ''" in result.output
+    assert get_cli_context().wrap is False

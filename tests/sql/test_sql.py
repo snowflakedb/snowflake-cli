@@ -866,6 +866,187 @@ def test_sql_option_timing_last_wins(
     assert _TIMING_WARNING not in result.output
 
 
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("true", True),
+        ("YES", True),
+        ("on", True),
+        ("1", True),
+        ("false", False),
+        ("NO", False),
+        ("off", False),
+        ("0", False),
+    ],
+)
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_wrap_accepts_snowsql_booleans(
+    mock_execute, mock_connect, runner, mock_cursor, value, expected
+):
+    mock_execute.return_value = (mock_cursor([(1,)], ["n"]) for _ in range(1))
+    result = runner.invoke(["sql", "-q", "select 1 as n", "-o", f"wrap={value}"])
+    assert result.exit_code == 0, result.output
+    assert "| 1 |" in result.output
+    assert get_cli_context().wrap is expected
+
+
+@pytest.mark.parametrize("value", ["", "maybe"])
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_wrap_invalid_value_runs_no_sql(
+    mock_execute, mock_connect, runner, tmp_path, value
+):
+    spool = tmp_path / "out.txt"
+    result = runner.invoke(
+        [
+            "sql",
+            "-q",
+            "select 1 as n",
+            "-o",
+            f"output_file={spool}",
+            "-o",
+            f"wrap={value}",
+        ]
+    )
+    assert result.exit_code != 0
+    assert f"Invalid value for wrap: {value!r}. Use true or false." in result.output
+    assert not spool.exists()
+    mock_execute.assert_not_called()
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_wrap_last_wins(mock_execute, mock_connect, runner, mock_cursor):
+    mock_execute.return_value = (mock_cursor([(1,)], ["n"]) for _ in range(1))
+    result = runner.invoke(
+        [
+            "sql",
+            "-q",
+            "select 1 as n",
+            "-o",
+            "wrap=false",
+            "-o",
+            "wrap=true",
+        ]
+    )
+    assert result.exit_code == 0, result.output
+    assert get_cli_context().wrap is True
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_wrap_defaults_to_true(mock_execute, mock_connect, runner, mock_cursor):
+    mock_execute.return_value = (mock_cursor([(1,)], ["n"]) for _ in range(1))
+    result = runner.invoke(["sql", "-q", "select 1 as n"])
+    assert result.exit_code == 0, result.output
+    assert get_cli_context().wrap is True
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_wrap_config_toml_and_precedence(
+    mock_execute, mock_connect, runner, mock_cursor, config_file, monkeypatch
+):
+    with config_file("[cli]\nwrap = false\n") as cfg:
+        mock_execute.return_value = (mock_cursor([(1,)], ["n"]) for _ in range(1))
+        from_cfg = runner.invoke_with_config_file(
+            str(cfg), ["sql", "-q", "select 1 as n"]
+        )
+        assert from_cfg.exit_code == 0, from_cfg.output
+        assert get_cli_context().wrap is False
+
+        monkeypatch.setenv("SNOWFLAKE_CLI_WRAP", "true")
+        mock_execute.return_value = (mock_cursor([(1,)], ["n"]) for _ in range(1))
+        from_env = runner.invoke_with_config_file(
+            str(cfg), ["sql", "-q", "select 1 as n"]
+        )
+        assert from_env.exit_code == 0, from_env.output
+        assert get_cli_context().wrap is True
+
+        mock_execute.return_value = (mock_cursor([(1,)], ["n"]) for _ in range(1))
+        from_opt = runner.invoke_with_config_file(
+            str(cfg), ["sql", "-q", "select 1 as n", "-o", "wrap=false"]
+        )
+        assert from_opt.exit_code == 0, from_opt.output
+        assert get_cli_context().wrap is False
+
+
+@pytest.mark.parametrize("env_value", ["", "maybe"])
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_wrap_invalid_env_var_runs_no_sql(
+    mock_execute, mock_connect, runner, tmp_path, monkeypatch, env_value
+):
+    spool = tmp_path / "out.txt"
+    monkeypatch.setenv("SNOWFLAKE_CLI_WRAP", env_value)
+    result = runner.invoke(["sql", "-q", "select 1 as n", "-o", f"output_file={spool}"])
+    assert result.exit_code != 0
+    assert (
+        f"Invalid value for SNOWFLAKE_CLI_WRAP: {env_value!r}. Use true or false."
+        in result.output
+    )
+    assert not spool.exists()
+    mock_execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "toml_value,expected_fragment",
+    [
+        ('"maybe"', "Invalid value for cli.wrap in config.toml: 'maybe'."),
+        ("123", "Invalid value for cli.wrap in config.toml: 123."),
+    ],
+)
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_wrap_invalid_config_value_runs_no_sql(
+    mock_execute,
+    mock_connect,
+    runner,
+    config_file,
+    tmp_path,
+    toml_value,
+    expected_fragment,
+):
+    spool = tmp_path / "out.txt"
+    with config_file(f"[cli]\nwrap = {toml_value}\n") as cfg:
+        result = runner.invoke_with_config_file(
+            str(cfg), ["sql", "-q", "select 1 as n", "-o", f"output_file={spool}"]
+        )
+    assert result.exit_code != 0
+    assert expected_fragment in result.output
+    assert not spool.exists()
+    mock_execute.assert_not_called()
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_set_wrap_false_disables_tty_cell_wrapping(
+    mock_execute, mock_connect, runner, mock_cursor, monkeypatch
+):
+    from rich.console import Console
+    from snowflake.cli._app import printing
+
+    long_value = "W" * 80
+    mock_execute.return_value = (
+        mock_cursor([(1, long_value)], ["ID", "TXT"]) for _ in range(1)
+    )
+    monkeypatch.setattr(printing, "_stdout_is_terminal", lambda: True)
+    monkeypatch.setattr(
+        printing,
+        "_render_console_for_table",
+        lambda: Console(
+            width=40,
+            height=25,
+            soft_wrap=True,
+            markup=False,
+            force_terminal=False,
+            legacy_windows=False,
+            color_system=None,
+            no_color=True,
+        ),
+    )
+
+    result = runner.invoke(
+        ["sql", "-q", "!set wrap=false\nselect 1 as ID, 'w' as TXT;"]
+    )
+    assert result.exit_code == 0, result.output
+    assert get_cli_context().wrap is False
+    assert f"| 1  | {long_value} |" in result.output
+
+
 @mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
 def test_sql_option_output_file_unwritable_path(
     mock_execute, mock_connect, runner, tmp_path

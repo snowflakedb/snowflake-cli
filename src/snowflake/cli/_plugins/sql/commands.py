@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass
 from enum import Enum
@@ -125,10 +126,17 @@ _QUIET_OPTION = "quiet"
 _OUTPUT_FORMAT_OPTION = "output_format"
 _TIMING_OPTION = "timing"
 _TIMING_IN_OUTPUT_FILE_OPTION = "timing_in_output_file"
-_STARTUP_BOOL_OPTIONS = (_QUIET_OPTION, _TIMING_OPTION, _TIMING_IN_OUTPUT_FILE_OPTION)
+_WRAP_OPTION = "wrap"
+_WRAP_ENV_VAR = "SNOWFLAKE_CLI_WRAP"
+_STARTUP_BOOL_OPTIONS = (
+    _QUIET_OPTION,
+    _TIMING_OPTION,
+    _TIMING_IN_OUTPUT_FILE_OPTION,
+    _WRAP_OPTION,
+)
 _SUPPORTED_OPTIONS = (
-    "Only output_file, quiet, output_format, timing and timing_in_output_file "
-    "are supported."
+    "Only output_file, quiet, output_format, timing, timing_in_output_file "
+    "and wrap are supported."
 )
 
 
@@ -154,6 +162,30 @@ def _parse_snowsql_option(raw: str) -> tuple[str, str]:
     return key.strip(), value
 
 
+def _resolve_wrap_default() -> bool:
+    """Read default table wrapping from SNOWFLAKE_CLI_WRAP or [cli].wrap."""
+    env_value = os.environ.get(_WRAP_ENV_VAR)
+    if env_value is not None:
+        try:
+            return parse_bool_value(_WRAP_ENV_VAR, env_value)
+        except ValueError as e:
+            raise CliArgumentError(str(e)) from e
+
+    config_value = get_config_value_without_env("cli", key=_WRAP_OPTION, default=None)
+    if config_value is None:
+        return True
+    if isinstance(config_value, bool):
+        return config_value
+    if isinstance(config_value, str):
+        try:
+            return parse_bool_value("cli.wrap in config.toml", config_value)
+        except ValueError as e:
+            raise CliArgumentError(str(e)) from e
+    raise CliArgumentError(
+        f"Invalid value for cli.wrap in config.toml: {config_value!r}. Use true or false."
+    )
+
+
 @dataclass(frozen=True)
 class _StartupOptions:
     output_file: str | None = None
@@ -161,6 +193,7 @@ class _StartupOptions:
     output_format: OutputFormat | None = None
     timing: bool | None = None
     timing_in_output_file: bool | None = None
+    wrap: bool | None = None
 
 
 def _resolve_startup_options(raw_options: List[str] | None) -> _StartupOptions:
@@ -196,6 +229,7 @@ def _resolve_startup_options(raw_options: List[str] | None) -> _StartupOptions:
         output_format=output_format,
         timing=bools.get(_TIMING_OPTION),
         timing_in_output_file=bools.get(_TIMING_IN_OUTPUT_FILE_OPTION),
+        wrap=bools.get(_WRAP_OPTION),
     )
 
 
@@ -240,6 +274,7 @@ def _warn_timing_outside_repl(resolved: _StartupOptions) -> None:
 def _apply_startup_options(raw_options: List[str] | None, is_repl: bool) -> None:
     resolved = _resolve_startup_options(raw_options)
     _reject_format_flag_conflict(resolved)
+    wrap = resolved.wrap if resolved.wrap is not None else _resolve_wrap_default()
     if not is_repl:
         _warn_timing_outside_repl(resolved)
     manager = get_cli_context_manager()
@@ -253,6 +288,7 @@ def _apply_startup_options(raw_options: List[str] | None, is_repl: bool) -> None
         manager.timing = resolved.timing
     if resolved.timing_in_output_file is not None:
         manager.timing_in_output_file = resolved.timing_in_output_file
+    manager.wrap = wrap
 
 
 @app.command(
@@ -362,7 +398,22 @@ def _apply_startup_options(raw_options: List[str] | None, is_repl: bool) -> None
                 code("-o timing=false"),
                 " and ",
                 code("-o timing_in_output_file=true"),
-                " control the Time Elapsed line, which only the interactive REPL prints.",
+                " control the Time Elapsed line, which only the interactive REPL prints. ",
+                code("-o wrap=false"),
+                " disables line wrapping in ",
+                code("TABLE"),
+                " output so each row stays on one line while keeping the ASCII table grid "
+                "(default is ",
+                code("true"),
+                "; override the default with ",
+                code("wrap = false"),
+                " in the ",
+                code("[cli]"),
+                " section of ",
+                code("config.toml"),
+                " or ",
+                code("SNOWFLAKE_CLI_WRAP"),
+                ").",
             ),
             note(
                 "When the query contains characters the shell interprets (for example ",
@@ -489,7 +540,7 @@ def execute_sql(
         metavar="KEY=VALUE",
         help=(
             "Sets a SnowSQL-style option for this run. Supported options are "
-            "output_file, quiet, output_format, timing and timing_in_output_file. "
+            "output_file, quiet, output_format, timing, timing_in_output_file and wrap. "
             "-o output_file=\\<path\\> appends query "
             "results to the file and still prints them, like !spool \\<path\\>. "
             "An empty output_file turns spooling off, and output_file=off "
@@ -504,6 +555,10 @@ def execute_sql(
             "-o timing_in_output_file=true also writes it to the output file, "
             "like the matching !set options. That line is printed only in the "
             "interactive REPL, so a true value with -q, -f or -i prints a warning. "
+            "-o wrap=false disables line wrapping in TABLE output cells so each "
+            "row stays on one line while keeping the ASCII table grid, like "
+            "!set wrap=false, and overrides cli.wrap in config.toml and "
+            "SNOWFLAKE_CLI_WRAP. "
             "Repeat -o to set several options. The last value of an option wins."
         ),
         show_default=False,

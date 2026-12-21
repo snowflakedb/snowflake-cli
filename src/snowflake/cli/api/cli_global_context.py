@@ -110,6 +110,8 @@ class _CliGlobalContextManager:
     timing: bool = True
     # SnowSQL timing_in_output_file: also write it to an open spool. Needs timing.
     timing_in_output_file: bool = False
+    # SnowSQL wrap: wrap TABLE/PLAIN cells to terminal width on a TTY.
+    wrap: bool = True
     # REPL-only. One-shot SQL keeps VerboseCursor's own statement logging.
     echo: bool = False
     spool_path: Path | None = None
@@ -390,6 +392,10 @@ class _CliGlobalContextAccess:
     @property
     def timing_in_output_file(self) -> bool:
         return self._manager.timing_in_output_file
+
+    @property
+    def wrap(self) -> bool:
+        return self._manager.wrap
 
     @property
     def echo_enabled(self) -> bool:

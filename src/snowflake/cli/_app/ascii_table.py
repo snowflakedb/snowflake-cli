@@ -382,19 +382,22 @@ def stream_probed_table(
     on_success: Callable[[], None],
     plain: bool = False,
     stream: object | None = None,
+    wrap: bool = True,
 ) -> None:
     preferred = preferred_widths(probed.columns, probed.rows)
-    if is_tty:
+    effective_wrap = is_tty and wrap
+    if effective_wrap:
         widths = allocate_tty_widths(preferred, console.width, plain=plain)
-        wrap = True
     else:
+        # Keep the PIPE_MAX_COLUMN_WIDTH cap even when TTY wrap is disabled:
+        # a single wide probe value would otherwise pad every later streamed
+        # row, and values past the probe can overflow the header rule anyway.
         widths = allocate_pipe_widths(preferred)
-        wrap = False
     bold_header = bool(is_tty and console.color_system and not console.no_color)
     writer = _AsciiTableWriter(
         columns=probed.columns,
         widths=widths,
-        wrap=wrap,
+        wrap=effective_wrap,
         bold_header=bold_header,
         flush_chunks=is_tty,
         plain=plain,

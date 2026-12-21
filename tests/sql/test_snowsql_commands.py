@@ -397,10 +397,10 @@ def test_rehash_from_args():
 _SET_USAGE = (
     "Usage: `!set output_format=<format>` | `!set quiet=<true|false>` | "
     "`!set timing=<true|false>` | `!set timing_in_output_file=<true|false>` | "
-    "`!set echo=<true|false>` | `!set output_file=<path>`"
+    "`!set wrap=<true|false>` | `!set echo=<true|false>` | `!set output_file=<path>`"
 )
 _SET_SUPPORTED = (
-    "Only output_format, quiet, timing, timing_in_output_file, echo "
+    "Only output_format, quiet, timing, timing_in_output_file, wrap, echo "
     "and output_file are supported."
 )
 _OUTPUT_FILE_VALUE_REQUIRED = "You must specify a value for output_file. " + _SET_USAGE
@@ -620,6 +620,61 @@ def test_set_execute_sets_timing_options():
 
     assert get_cli_context().timing is False
     assert get_cli_context().timing_in_output_file is True
+
+
+@pytest.mark.parametrize("option", ["wrap", "WRAP"])
+@pytest.mark.parametrize("value", ["true", "Yes", "on", "1", "false", "NO", "off", "0"])
+def test_set_wrap_accepts_snowsql_booleans(option, value):
+    assert SetCommand.from_args(f"{option}={value}") == CompileCommandResult(
+        command=SetCommand(option="wrap", value=value)
+    )
+
+
+@pytest.mark.parametrize(
+    "raw_args, error_message",
+    (
+        ("wrap=", "Invalid value for wrap: ''. Use true or false."),
+        ("wrap=maybe", "Invalid value for wrap: 'maybe'. Use true or false."),
+        ("wrap=true WRAP=false", "Duplicated argument 'wrap'"),
+        (
+            "wrap=false quiet=true",
+            f"Too many arguments passed to 'set' command. {_SET_USAGE}",
+        ),
+    ),
+)
+def test_set_wrap_rejects_invalid_input(raw_args, error_message):
+    assert SetCommand.from_args(raw_args) == CompileCommandResult(
+        error_message=error_message
+    )
+
+
+def test_set_wrap_empty_does_not_change_existing_value():
+    manager = get_cli_context_manager()
+    assert manager.wrap is True
+    rejected = SetCommand.from_args("wrap=")
+    assert rejected.command is None
+    assert manager.wrap is True
+
+    SetCommand(option="wrap", value="false").execute(mock.Mock())
+    assert manager.wrap is False
+    rejected_again = SetCommand.from_args("wrap=")
+    assert rejected_again.error_message is not None
+    assert manager.wrap is False
+
+
+def test_set_execute_sets_wrap():
+    manager = get_cli_context_manager()
+    assert manager.wrap is True
+    SetCommand(option="wrap", value="false").execute(mock.Mock())
+    assert get_cli_context().wrap is False
+    SetCommand(option="wrap", value="on").execute(mock.Mock())
+    assert get_cli_context().wrap is True
+
+
+def test_set_usage_and_supported_mention_wrap():
+    assert "`!set wrap=<true|false>`" in _SET_USAGE
+    assert "wrap" in _SET_SUPPORTED
+    assert "wrap" in (SetCommand.__doc__ or "")
 
 
 def test_set_usage_and_supported_mention_output_file():

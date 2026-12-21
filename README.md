@@ -201,6 +201,12 @@ change the format later.
 options from the start of a run. Only the interactive REPL prints the
 `Time Elapsed` line, so with `-q`, `-f`, or `-i` a false value changes nothing
 and a true value prints a warning.
+`-o wrap=false` and `!set wrap=false` disable line wrapping in `TABLE` output
+cells so each row stays on one line while keeping the ASCII table grid. The
+default is `wrap=true`. Set `wrap = false` under `[cli]` in `config.toml` or
+`SNOWFLAKE_CLI_WRAP=false` to change the default (`snow sql` only);
+`-o wrap=<true|false>` overrides both for that run, and `!set wrap=<true|false>`
+can change it later in the session.
 
 ```toml
 [cli]

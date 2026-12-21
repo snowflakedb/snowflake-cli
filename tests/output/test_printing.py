@@ -1528,3 +1528,110 @@ def test_print_result_spool_json(capsys, tmp_path):
 
     assert "json-row" in get_output(capsys)
     assert "json-row" in contents
+
+
+def test_tty_rich_table_wrap_default_wraps_long_cell(capsys, monkeypatch):
+    _force_tty(monkeypatch, 40, color=False)
+    long_value = "A" * 80
+    _print_rows([{"ID": "1", "DESCRIPTION": long_value}])
+    out = get_output(capsys)
+    assert long_value not in out
+    assert out.count("A") == 80
+
+
+def test_tty_rich_table_wrap_false_keeps_row_on_single_line(capsys, monkeypatch):
+    _force_tty(monkeypatch, 40, color=False)
+    entered = _spy_live(monkeypatch)
+    long_value = "A" * 80
+    get_cli_context_manager().wrap = False
+
+    _print_rows(
+        [{"ID": "1", "DESCRIPTION": long_value}, {"ID": "2", "DESCRIPTION": "short"}]
+    )
+    out = get_output(capsys)
+
+    assert entered["n"] == 0
+    lines = out.splitlines()
+    assert lines == [
+        "+" + "-" * 87 + "+",
+        "| ID | DESCRIPTION" + " " * 70 + "|",
+        "|----+-" + "-" * 81 + "|",
+        f"| 1  | {long_value} |",
+        "| 2  | short" + " " * 76 + "|",
+        "+" + "-" * 87 + "+",
+    ]
+    assert out.endswith("+\n")
+    assert not out.endswith("+\n\n")
+
+
+def test_tty_rich_table_wrap_false_preserves_color_headers(capsys, monkeypatch):
+    _force_tty(monkeypatch, 40, color=True)
+    long_value = "A" * 80
+    get_cli_context_manager().wrap = False
+
+    _print_rows([{"ID": "1", "DESCRIPTION": long_value}])
+    out = capsys.readouterr().out
+
+    assert "\x1b[1m" in out
+    assert f"| 1  | {long_value} |" in _strip_csi(out)
+
+
+def test_tty_streamed_table_wrap_false_keeps_row_on_single_line(capsys, monkeypatch):
+    monkeypatch.setattr(ascii_table, "PROBE_MAX_CELLS", 1)
+    _force_tty(monkeypatch, 40, color=False)
+    long_value = "A" * 80
+    get_cli_context_manager().wrap = False
+
+    _print_rows(
+        [{"ID": "1", "DESCRIPTION": "abcd"}, {"ID": "2", "DESCRIPTION": long_value}]
+    )
+    out = get_output(capsys)
+
+    assert f"| 2  | {long_value} |" in out
+    assert len([line for line in out.splitlines() if "A" in line]) == 1
+
+
+def test_tty_single_table_wrap_false_keeps_row_on_single_line(capsys, monkeypatch):
+    _force_tty(monkeypatch, 40, color=False)
+    long_value = "B" * 80
+    get_cli_context_manager().wrap = False
+
+    print_result(
+        ObjectResult({"long_key": long_value}), output_format=OutputFormat.TABLE
+    )
+    out = get_output(capsys)
+
+    assert f"| long_key | {long_value} |" in out
+    assert out.endswith("+\n")
+    assert not out.endswith("+\n\n")
+
+
+def test_tty_plain_table_wrap_false_keeps_row_on_single_line(capsys, monkeypatch):
+    monkeypatch.setattr(ascii_table, "PROBE_MAX_CELLS", 1)
+    _force_tty(monkeypatch, 40, color=False)
+    long_value = "x" * 81
+    get_cli_context_manager().wrap = False
+
+    _print_plain_rows([{"c": long_value}, {"c": long_value}])
+    data_lines = [line for line in get_output(capsys).splitlines() if "x" in line]
+
+    assert data_lines == [long_value, long_value]
+
+
+@pytest.mark.parametrize("legacy_windows", [False, True])
+def test_unwrapped_console_copies_legacy_windows(legacy_windows):
+    from snowflake.cli._app.printing import _unwrapped_console
+
+    source = Console(
+        file=io.StringIO(),
+        width=40,
+        height=25,
+        force_terminal=True,
+        color_system="windows" if legacy_windows else "standard",
+        legacy_windows=legacy_windows,
+    )
+    unwrapped = _unwrapped_console(source)
+
+    assert unwrapped.legacy_windows is legacy_windows
+    assert unwrapped.color_system == source.color_system
+    assert unwrapped.is_terminal is True

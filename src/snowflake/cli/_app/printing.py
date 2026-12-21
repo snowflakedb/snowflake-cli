@@ -626,6 +626,21 @@ def _render_console_for_table() -> Console:
     )
 
 
+def _unwrapped_console(console: Console) -> Console:
+    """Build an unbounded console that keeps each table row on one line."""
+    return Console(
+        file=console.file,
+        width=_NON_TERMINAL_RENDER_WIDTH,
+        height=_NON_TERMINAL_RENDER_WIDTH,
+        soft_wrap=True,
+        markup=False,
+        force_terminal=console.is_terminal,
+        color_system=console.color_system,
+        no_color=console.no_color,
+        legacy_windows=console.legacy_windows,
+    )
+
+
 def _print_multiple_table_results(
     obj: CollectionResult, output_format: OutputFormat | None = None
 ):
@@ -641,6 +656,7 @@ def _print_multiple_table_results(
         return
     console = _render_console_for_table()
     is_tty = _stdout_is_terminal()
+    wrap = get_cli_context().wrap
     maybe_log_large_result(probed.cells, probed.chars, is_tty)
 
     def _trailer() -> None:
@@ -655,6 +671,7 @@ def _print_multiple_table_results(
         probed,
         console=console,
         is_tty=is_tty,
+        wrap=wrap,
         on_success=_trailer,
         plain=_is_plain_format(output_format),
         stream=_result_stream(),
@@ -670,6 +687,15 @@ def _print_rich_table(
     for column in columns:
         table.add_column(column, overflow="fold")
     console = _render_console_for_table()
+    if not get_cli_context().wrap:
+        for row in rows:
+            table.add_row(*row)
+        unwrapped = _unwrapped_console(console)
+        unwrapped.print(table)
+        if console.is_terminal and not _is_plain_format(output_format):
+            unwrapped.file.write("\n")
+        unwrapped.file.flush()
+        return
     with Live(table, console=console, refresh_per_second=4):
         for row in rows:
             table.add_row(*row)
@@ -820,6 +846,11 @@ def _print_single_table(obj, output_format: OutputFormat | None = None):
         table.add_row(
             sanitize_for_terminal(str(key)), sanitize_for_terminal(__to_str(value))
         )
+    if not get_cli_context().wrap:
+        unwrapped = _unwrapped_console(_render_console_for_table())
+        unwrapped.print(table)
+        unwrapped.file.flush()
+        return
     _rich_print(table, flush=True)
 
 

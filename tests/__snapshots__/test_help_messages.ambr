@@ -13952,9 +13952,9 @@
   |                                                             output_file,     |
   |                                                             quiet,           |
   |                                                             output_format,   |
-  |                                                             timing and       |
+  |                                                             timing,          |
   |                                                             timing_in_outpu… |
-  |                                                             -o               |
+  |                                                             and wrap. -o     |
   |                                                             output_file=<pa… |
   |                                                             appends query    |
   |                                                             results to the   |
@@ -14009,7 +14009,22 @@
   |                                                             REPL, so a true  |
   |                                                             value with -q,   |
   |                                                             -f or -i prints  |
-  |                                                             a warning.       |
+  |                                                             a warning. -o    |
+  |                                                             wrap=false       |
+  |                                                             disables line    |
+  |                                                             wrapping in      |
+  |                                                             TABLE output     |
+  |                                                             cells so each    |
+  |                                                             row stays on one |
+  |                                                             line while       |
+  |                                                             keeping the      |
+  |                                                             ASCII table      |
+  |                                                             grid, like !set  |
+  |                                                             wrap=false, and  |
+  |                                                             overrides        |
+  |                                                             cli.wrap in      |
+  |                                                             config.toml and  |
+  |                                                             SNOWFLAKE_CLI_W… |
   |                                                             Repeat -o to set |
   |                                                             several options. |
   |                                                             The last value   |
@@ -14075,7 +14090,10 @@
   | terminal from the start of a run. -o output_format=<format> sets the         |
   | starting output format. It cannot be combined with --format. -o timing=false |
   | and -o timing_in_output_file=true control the Time Elapsed line, which only  |
-  | the interactive REPL prints.                                                 |
+  | the interactive REPL prints. -o wrap=false disables line wrapping in TABLE   |
+  | output so each row stays on one line while keeping the ASCII table grid      |
+  | (default is true; override the default with wrap = false in the [cli]        |
+  | section of config.toml or SNOWFLAKE_CLI_WRAP).                               |
   |                                                                              |
   | Note: When the query contains characters the shell interprets (for example $ |
   | in SYSTEM$CLIENT_VERSION_INFO() functions), wrap the query in single quotes: |
