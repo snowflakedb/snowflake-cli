@@ -27,7 +27,7 @@ jobs:
   changes:
     uses: ./.github/workflows/changes.yaml
   # Required check `tests (<os>, <py>)` must report on every PR, including
-  # docs/CODEOWNERS-only ones. A job-level `if:` on a matrix job prevents the
+  # docs, CODEOWNERS, or .owners-only ones. A job-level `if:` on a matrix job prevents the
   # matrix from expanding, so the per-cell required checks are never posted
   # and the PR sits BLOCKED. Keep the gate at the step level instead — the
   # matrix still expands and each cell posts a (no-op) success.

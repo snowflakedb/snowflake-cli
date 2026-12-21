@@ -67,6 +67,7 @@ jobs:
             '^LICENSE$'
             '^\.github/CODEOWNERS$'
             '^\.github/CODEOWNERS\.public$'
+            '^\.owners/'
             '^\.ai/review/'
             '^scripts/mirroring/'
             '^\.github/workflows/mirror-'
