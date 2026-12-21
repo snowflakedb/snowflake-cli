@@ -906,7 +906,6 @@ def app_run(
         "--from-release-directive",
         help=f"""Creates or upgrades an application object to the version and patch specified by the release directive applicable to your Snowflake account.
         The command fails if no release directive exists for your Snowflake account for a given application package, which is determined from the project definition file. Default: unset.""",
-        is_flag=True,
     ),
     channel: str = typer.Option(
         None,
@@ -1760,13 +1759,11 @@ def app_publish(
         False,
         "--create-version",
         help="Create a new version or patch based on the provided `--version` and `--patch` values. Fallback to the manifest values if not provided.",
-        is_flag=True,
     ),
     from_stage: bool = typer.Option(
         False,
         "--from-stage",
         help="When enabled, the Snowflake CLI creates a version from the current application package stage without syncing to the stage first. Can only be used with `--create-version` flag.",
-        is_flag=True,
     ),
     label: Optional[str] = typer.Option(
         None,

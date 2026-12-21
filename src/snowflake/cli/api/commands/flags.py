@@ -128,6 +128,12 @@ def _output_format_callback(ctx: click.Context, param: click.Parameter, value):
     return value
 
 
+def _complete_connection_name(ctx, args, incomplete):
+    # Typer binds `autocompletion` callback arguments by name, so the names matter.
+    # Typer filters the returned names by the `incomplete` prefix.
+    return list(get_all_connections())
+
+
 ConnectionOption = typer.Option(
     None,
     "--connection",
@@ -137,7 +143,7 @@ ConnectionOption = typer.Option(
     callback=_connection_callback("connection_name"),
     show_default=False,
     rich_help_panel=CONNECTION_CONFIGURATION_PANEL,
-    shell_complete=lambda _, __, ___: list(get_all_connections()),
+    autocompletion=_complete_connection_name,
 )
 
 TemporaryConnectionOption = typer.Option(
@@ -146,7 +152,6 @@ TemporaryConnectionOption = typer.Option(
     "-x",
     help="Uses a connection defined with command-line parameters, instead of one defined in config",
     callback=_connection_callback("temporary_connection"),
-    is_flag=True,
     rich_help_panel=CONNECTION_CONFIGURATION_PANEL,
 )
 
@@ -374,7 +379,6 @@ EnableDiagOption = typer.Option(
     help="Whether to generate a connection diagnostic report.",
     callback=_connection_callback("enable_diag"),
     show_default=False,
-    is_flag=True,
     rich_help_panel=CONNECTION_CONFIGURATION_PANEL,
 )
 
@@ -437,7 +441,6 @@ OauthDisablePkceOption = typer.Option(
     help="Disables Proof Key for Code Exchange (PKCE). Default: `False`.",
     callback=_connection_callback("oauth_disable_pkce"),
     show_default=False,
-    is_flag=True,
     rich_help_panel=CONNECTION_CONFIGURATION_PANEL,
 )
 
@@ -447,7 +450,6 @@ OauthEnableRefreshTokensOption = typer.Option(
     help="Enables a silent re-authentication when the actual access token becomes outdated. Default: `False`.",
     callback=_connection_callback("oauth_enable_refresh_tokens"),
     show_default=False,
-    is_flag=True,
     rich_help_panel=CONNECTION_CONFIGURATION_PANEL,
 )
 
@@ -457,7 +459,6 @@ OauthEnableSingleUseRefreshTokensOption = typer.Option(
     help="Whether to opt-in to single-use refresh token semantics. Default: `False`.",
     callback=_connection_callback("oauth_enable_single_use_refresh_tokens"),
     show_default=False,
-    is_flag=True,
     rich_help_panel=CONNECTION_CONFIGURATION_PANEL,
 )
 
@@ -466,7 +467,6 @@ ClientStoreTemporaryCredentialOption = typer.Option(
     "--client-store-temporary-credential",
     help="Store the temporary credential.",
     callback=_connection_callback("client_store_temporary_credential"),
-    is_flag=True,
     show_default=False,
     rich_help_panel=CONNECTION_CONFIGURATION_PANEL,
 )
@@ -476,7 +476,6 @@ ServerSessionKeepAliveOption = typer.Option(
     "--server-session-keep-alive",
     help="Keep the session active indefinitely, even if there is no activity from the user.",
     callback=_connection_callback("server_session_keep_alive"),
-    is_flag=True,
     show_default=False,
     rich_help_panel=CONNECTION_CONFIGURATION_PANEL,
 )
@@ -567,7 +566,6 @@ SilentOption = typer.Option(
     "--silent",
     help="Turns off intermediate output to console.",
     callback=_context_callback("silent"),
-    is_flag=True,
     rich_help_panel=GLOBAL_CONFIGURATION_PANEL,
     is_eager=True,
 )
@@ -578,7 +576,6 @@ VerboseOption = typer.Option(
     "-v",
     help="Displays log entries for log levels `info` and higher.",
     callback=_context_callback("verbose"),
-    is_flag=True,
     rich_help_panel=GLOBAL_CONFIGURATION_PANEL,
 )
 
@@ -587,7 +584,6 @@ DebugOption = typer.Option(
     "--debug",
     help="Displays log entries for log levels `debug` and higher; debug logs contain additional information.",
     callback=_context_callback("enable_tracebacks"),
-    is_flag=True,
     rich_help_panel=GLOBAL_CONFIGURATION_PANEL,
 )
 
@@ -596,7 +592,6 @@ EnhancedExitCodesOption = typer.Option(
     "--enhanced-exit-codes",
     help="Differentiate exit error codes based on failure type.",
     callback=_context_callback("enhanced_exit_codes"),
-    is_flag=True,
     rich_help_panel=GLOBAL_CONFIGURATION_PANEL,
     is_eager=True,
     envvar="SNOWFLAKE_ENHANCED_EXIT_CODES",
@@ -780,7 +775,6 @@ def experimental_option(
         help=help_text,
         hidden=True,
         callback=_context_callback("experimental"),
-        is_flag=True,
         rich_help_panel=GLOBAL_CONFIGURATION_PANEL,
     )
 
@@ -975,5 +969,4 @@ ForceOption = typer.Option(
     False,
     "--force",
     help="When enabled, this option causes the command to implicitly approve any prompts that arise. You should enable this option if interactive mode is not specified and if you want perform potentially destructive actions. Defaults to unset.",
-    is_flag=True,
 )

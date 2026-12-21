@@ -436,8 +436,6 @@ def execute_sql(
     single_transaction: Optional[bool] = typer.Option(
         False,
         help="Connects with autocommit disabled. Wraps BEGIN/COMMIT around statements to execute them as a single transaction, ensuring all commands complete successfully or no change is applied.",
-        flag_value=False,
-        is_flag=True,
     ),
     enabled_templating: List[_EnabledTemplating] = typer.Option(
         [_EnabledTemplating.LEGACY, _EnabledTemplating.STANDARD],
@@ -458,7 +456,6 @@ def execute_sql(
             "should be reviewed locally before execution. "
             "[env var: SNOWFLAKE_CLI_SQL_LOCAL_ONLY | config: cli.sql_local_only]"
         ),
-        is_flag=True,
     ),
     no_prompt_exit_repl: Optional[bool] = typer.Option(
         None,

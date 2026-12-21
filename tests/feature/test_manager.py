@@ -4780,6 +4780,7 @@ class TestStateFetchProgressHelper:
                 prog.callback("Loading feature views")
         mock_progress.assert_not_called()
 
+    @pytest.mark.filterwarnings('ignore:install "ipywidgets" for Jupyter support')
     def test_non_silent_writes_to_stderr_not_stdout(self, mock_cli_context):
         """The bar targets a stderr ``Console`` so JSON/CSV on stdout stays
         parseable even if someone forgot to set ``--format``."""

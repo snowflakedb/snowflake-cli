@@ -415,7 +415,7 @@ class OpenConnectionCache:
         with self._lock:
             loop = None
             try:
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
             except RuntimeError:
                 # This thread has no event loop the cleanup can be scheduled on.
                 pass

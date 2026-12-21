@@ -66,14 +66,13 @@ class Package(UpdatableModel):
         return input_list
 
     @model_validator(mode="after")
-    @classmethod
-    def validate_no_scripts_and_post_deploy(cls, value: Package):
-        if value.scripts and value.post_deploy:
+    def validate_no_scripts_and_post_deploy(self) -> Package:
+        if self.scripts and self.post_deploy:
             raise ValueError(
                 "package.scripts and package.post_deploy fields cannot be used together. "
                 "We recommend using package.post_deploy for all post package deploy scripts"
             )
-        return value
+        return self
 
 
 class PackageV11(Package):

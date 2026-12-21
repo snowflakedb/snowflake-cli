@@ -30,15 +30,12 @@ class EventSharingTelemetry(UpdatableModel):
     )
 
     @model_validator(mode="after")
-    @classmethod
-    def validate_telemetry_event_sharing(
-        cls, value: "EventSharingTelemetry"
-    ) -> "EventSharingTelemetry":
-        if value.optional_shared_events and not value.share_mandatory_events:
+    def validate_telemetry_event_sharing(self) -> "EventSharingTelemetry":
+        if self.optional_shared_events and not self.share_mandatory_events:
             raise ClickException(
                 "'telemetry.share_mandatory_events' must be set to 'true' when sharing optional events through 'telemetry.optional_shared_events'."
             )
-        return value
+        return self
 
     @field_validator("optional_shared_events")
     @classmethod

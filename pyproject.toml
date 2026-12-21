@@ -277,6 +277,19 @@ select = [
 
 [tool.pytest.ini_options]
 addopts = "-vv --maxfail=10 -m 'not integration and not performance and not e2e and not spcs and not loaded_modules and not integration_experimental'"
+# Third-party warnings we can't fix here stay out of the log. Keep each entry as
+# narrow as possible, so warnings raised by our own code remain visible.
+filterwarnings = [
+  # snowflake-core still declares its generated models with Pydantic V1 style `Config`.
+  "ignore::pydantic.warnings.PydanticDeprecatedSince20:snowflake.core",
+  # The connector's connection diagnostics still use deprecated names and pyOpenSSL APIs.
+  "ignore:connection_diag_whitelist_path has been deprecated:DeprecationWarning:snowflake.connector",
+  "ignore:X509.get_(subject|issuer) is deprecated:DeprecationWarning:snowflake.connector",
+  # The CLI warns when the platform encoding is not UTF-8, which is the case on the Windows CI runners.
+  # Tests that assert on these warnings record them with `catch_warnings` / `pytest.warns`, which bypass this filter.
+  "ignore:Encoding mismatch detected",
+  "ignore:Console is not configured for UTF-8 output",
+]
 markers = [
   "integration: mark test as integration test",
   "performance: mark test as performance test",

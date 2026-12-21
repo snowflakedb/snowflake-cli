@@ -117,7 +117,6 @@ def deploy(
         "--from-release-directive",
         help=f"""Creates or upgrades an application object to the version and patch specified by the release directive applicable to your Snowflake account.
         The command fails if no release directive exists for your Snowflake account for a given application package, which is determined from the project definition file. Default: unset.""",
-        is_flag=True,
     ),
     interactive: bool = InteractiveOption,
     force: Optional[bool] = ForceOption,
@@ -271,7 +270,6 @@ def version_create(
         False,
         "--skip-git-check",
         help="When enabled, the Snowflake CLI skips checking if your project has any untracked or stages files in git. Default: unset.",
-        is_flag=True,
     ),
     interactive: bool = InteractiveOption,
     force: Optional[bool] = ForceOption,

@@ -193,7 +193,7 @@ class UpdatableModel(BaseModel):
         integer value etc.
         """
         for field, value in update_values.items():
-            if field in self.model_fields.keys():
+            if field in type(self).model_fields.keys():
                 if (
                     hasattr(getattr(self, field), "update_from_dict")
                     and field in self.model_fields_set

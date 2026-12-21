@@ -205,28 +205,24 @@ def register_login(app: SnowTyperFactory) -> None:
             False,
             "--clear-warehouse",
             help="Remove the stored connection warehouse.",
-            is_flag=True,
             mutually_exclusive=["warehouse"],
         )(),
         clear_database: bool = OverrideableOption(
             False,
             "--clear-database",
             help="Remove the stored connection database.",
-            is_flag=True,
             mutually_exclusive=["database"],
         )(),
         clear_schema: bool = OverrideableOption(
             False,
             "--clear-schema",
             help="Remove the stored connection schema.",
-            is_flag=True,
             mutually_exclusive=["schema"],
         )(),
         no_default: bool = typer.Option(
             False,
             "--no-default",
             help="Leave the default connection unchanged.",
-            is_flag=True,
         ),
         **options,
     ) -> CommandResult:

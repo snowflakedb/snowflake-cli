@@ -15,6 +15,7 @@ mock_session_has_warehouse = mock.patch(
 bundle_root = Path("output") / "bundle" / "snowpark"
 
 
+@pytest.mark.filterwarnings("ignore:Duplicate name")
 @pytest.mark.parametrize(
     "artifacts, local_path, stage_path",
     [

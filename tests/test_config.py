@@ -333,6 +333,7 @@ def test_default_connection_with_overwritten_values(test_snowcli_config):
     }
 
 
+@pytest.mark.filterwarnings("ignore:Bad owner or permissions")
 def test_not_found_default_connection(test_root_path):
     config_init(Path(test_root_path / "empty_config.toml"))
     with pytest.raises(MissingConfigurationError) as ex:
@@ -344,6 +345,7 @@ def test_not_found_default_connection(test_root_path):
     )
 
 
+@pytest.mark.filterwarnings("ignore:Bad owner or permissions")
 @mock.patch.dict(
     os.environ,
     {

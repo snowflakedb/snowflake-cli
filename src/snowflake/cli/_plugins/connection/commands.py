@@ -448,7 +448,6 @@ def add(
     server_session_keep_alive: Optional[bool] = typer.Option(
         None,
         "--server-session-keep-alive",
-        is_flag=True,
         help=(
             "Enable server-side session keep-alive to prevent the session from "
             "timing out during long operations."
@@ -457,13 +456,11 @@ def add(
     client_store_temporary_credential: Optional[bool] = typer.Option(
         None,
         *ClientStoreTemporaryCredentialOption.param_decls,
-        is_flag=True,
         help="Store the temporary credential.",
     ),
     set_as_default: bool = typer.Option(
         False,
         "--default",
-        is_flag=True,
         help="If provided the connection will be configured as default connection.",
     ),
     no_interactive: bool = NoInteractiveOption,
@@ -649,7 +646,6 @@ def test(
             "Without this flag, `--enable-diag` writes that diagnostic only "
             "to the report file."
         ),
-        is_flag=True,
     ),
     **options,
 ) -> CommandResult:

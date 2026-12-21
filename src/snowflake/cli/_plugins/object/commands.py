@@ -139,7 +139,6 @@ def in_account_option_():
     return typer.Option(
         None,
         "--in-account",
-        is_flag=True,
         help="Lists objects across the entire account.",
     )
 

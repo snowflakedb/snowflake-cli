@@ -129,7 +129,6 @@ until_option = typer.Option(
 show_all_columns_option = typer.Option(
     False,
     "--all",
-    is_flag=True,
     help="Fetch all columns.",
 )
 
@@ -322,7 +321,6 @@ def drop(
         False,
         "--force",
         help="Drops the service along with any block storage volumes it contains. Without this flag, dropping a service that contains block storage volumes fails.",
-        is_flag=True,
     ),
     **options,
 ) -> CommandResult:
@@ -525,7 +523,6 @@ def execute_job(
         False,
         "--async",
         help="Execute the job asynchronously without waiting for completion.",
-        is_flag=True,
     ),
     replicas: Optional[int] = typer.Option(
         None,
@@ -658,19 +655,17 @@ def logs(
         False,
         "--previous-logs",
         help="Retrieve logs from the last terminated container.",
-        is_flag=True,
     ),
     since_timestamp: Optional[str] = typer.Option(
         "", "--since", help="Start log retrieval from a specified UTC timestamp."
     ),
     include_timestamps: bool = typer.Option(
-        False, "--include-timestamps", help="Include timestamps in logs.", is_flag=True
+        False, "--include-timestamps", help="Include timestamps in logs."
     ),
     follow: bool = typer.Option(
         False,
         "--follow",
         help="Stream logs in real-time.",
-        is_flag=True,
     ),
     follow_interval: int = typer.Option(
         2,

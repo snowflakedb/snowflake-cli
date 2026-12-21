@@ -229,3 +229,25 @@ def test_cannot_callback_unknown_context_args(callback):
             opt=typer.Option(None, "--my-opt", callback=callback("attr_does_not_exist"))
         ):
             pass
+
+
+@pytest.mark.parametrize(
+    "incomplete, expected",
+    [("", ["dev", "prod", "prod_eu"]), ("pro", ["prod", "prod_eu"]), ("x", [])],
+)
+@patch("snowflake.cli.api.commands.flags.get_all_connections")
+def test_connection_option_completes_connection_names(
+    mock_get_all_connections, incomplete, expected
+):
+    mock_get_all_connections.return_value = {"dev": {}, "prod": {}, "prod_eu": {}}
+    app = Typer()
+
+    @app.command()
+    def _(connection: str = flags.ConnectionOption):
+        pass
+
+    command = typer.main.get_command(app)
+    param = next(p for p in command.params if p.name == "connection")
+    items = param.shell_complete(click.Context(command), incomplete)
+
+    assert [item.value for item in items] == expected

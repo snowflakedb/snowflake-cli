@@ -93,7 +93,6 @@ OpenOption = typer.Option(
     False,
     "--open",
     help="Whether to open the Streamlit app in a browser.",
-    is_flag=True,
 )
 
 _STREAMLIT_RELATED = (
@@ -235,13 +234,11 @@ def streamlit_share(
         False,
         "--with-grant-option",
         help="Also let the grantee share the app with others.",
-        is_flag=True,
     ),
     grant_location_usage: bool = typer.Option(
         False,
         "--grant-location-usage",
         help="Also grant the grantee USAGE on the database and schema holding the app.",
-        is_flag=True,
     ),
     **options,
 ) -> CommandResult:
@@ -422,7 +419,6 @@ LegacyOption = typer.Option(
     False,
     "--legacy",
     help="Use legacy ROOT_LOCATION SQL syntax.",
-    is_flag=True,
 )
 
 

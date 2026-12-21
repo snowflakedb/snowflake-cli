@@ -18,5 +18,4 @@ ValidateOption = typer.Option(
     True,
     "--validate/--no-validate",
     help="When enabled, this option triggers validation of a deployed Snowflake Native App's setup script SQL",
-    is_flag=True,
 )

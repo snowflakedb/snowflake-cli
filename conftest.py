@@ -10,6 +10,18 @@ from snowflake.cli.api.config import (
     get_env_variable_name,
 )
 
+# The test conftests import these modules before pytest loads them through
+# `pytest_plugins`, which makes pytest emit PytestAssertRewriteWarning for each
+# one. Registering them here, before any conftest runs, lets pytest rewrite them
+# on first import.
+pytest.register_assert_rewrite(
+    "tests_common",
+    "tests.testing_utils",
+    "tests.project.fixtures",
+    "tests_integration.testing_utils",
+    "tests_integration.snowflake_connector",
+)
+
 IGNORE_NEW_VERSION_WARNING_ENV = get_env_variable_name(
     CLI_SECTION, key=IGNORE_NEW_VERSION_WARNING_KEY
 )

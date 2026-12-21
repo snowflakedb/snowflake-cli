@@ -1235,6 +1235,9 @@ def test_workspace_replaces_only_the_user_config_paths(runner, monkeypatch, tmp_
     assert seen[-1] == str(Path("/usr/lib64/snowflake/snowsql/config"))
 
 
+@pytest.mark.filterwarnings(
+    "ignore:The 'insecure_mode' connection property is deprecated"
+)
 def test_options_fill_omitted_connection_settings_and_connection_wins(runner, tmp_path):
     snowsql = _write(
         tmp_path / "snowsql.cnf",

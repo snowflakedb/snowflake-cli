@@ -43,6 +43,7 @@ def test_streamlit_help(runner):
     assert result.exit_code == 0, result.output
 
 
+@pytest.mark.filterwarnings("ignore:Bad owner or permissions")
 @mock.patch("snowflake.connector.connect")
 @mock.patch.dict(os.environ, {}, clear=True)
 def test_custom_config_path(mock_conn, runner, mock_cursor):
