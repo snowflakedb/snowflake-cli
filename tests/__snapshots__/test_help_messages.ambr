@@ -9537,6 +9537,70 @@
   
   '''
 # ---
+# name: test_help_messages[skills.install]
+  '''
+                                                                                  
+   Usage: root skills install [OPTIONS] [global options]                          
+                                                                                  
+   Installs the Snowflake CLI skill for coding agents.                            
+                                                                                  
+  +- Options --------------------------------------------------------------------+
+  | --agent          [claude]  Install the skill for a specific coding agent     |
+  |                            (for example, claude) even when auto-detection    |
+  |                            does not find it.                                 |
+  | --help   -h                Show this message and exit.                       |
+  +------------------------------------------------------------------------------+
+  +- Global options -------------------------------------------------------------+
+  | Global options: --format, --verbose, --debug, --silent,                      |
+  | --enhanced-exit-codes, --decimal-precision                                   |
+  |                                                                              |
+  | Run `snow --help` for full descriptions, or use `--help-all` on this         |
+  | command.                                                                     |
+  +------------------------------------------------------------------------------+
+  
+  
+  '''
+# ---
+# name: test_help_messages[skills.uninstall]
+  '''
+                                                                                  
+   Usage: root skills uninstall [OPTIONS] [global options]                        
+                                                                                  
+   Removes Snowflake CLI-managed skills for coding agents.                        
+                                                                                  
+  +- Options --------------------------------------------------------------------+
+  | --agent          [claude]  Uninstall the skill for a specific coding agent.  |
+  | --help   -h                Show this message and exit.                       |
+  +------------------------------------------------------------------------------+
+  +- Global options -------------------------------------------------------------+
+  | Global options: --format, --verbose, --debug, --silent,                      |
+  | --enhanced-exit-codes, --decimal-precision                                   |
+  |                                                                              |
+  | Run `snow --help` for full descriptions, or use `--help-all` on this         |
+  | command.                                                                     |
+  +------------------------------------------------------------------------------+
+  
+  
+  '''
+# ---
+# name: test_help_messages[skills]
+  '''
+                                                                                  
+   Usage: root skills [OPTIONS] COMMAND [ARGS]...                                 
+                                                                                  
+   Manages coding agent skills for Snowflake CLI.                                 
+                                                                                  
+  +- Options --------------------------------------------------------------------+
+  | --help  -h        Show this message and exit.                                |
+  +------------------------------------------------------------------------------+
+  +- Commands -------------------------------------------------------------------+
+  | install     Installs the Snowflake CLI skill for coding agents.              |
+  | uninstall   Removes Snowflake CLI-managed skills for coding agents.          |
+  +------------------------------------------------------------------------------+
+  
+  
+  '''
+# ---
 # name: test_help_messages[snowpark.build]
   '''
                                                                                   
@@ -16264,6 +16328,24 @@
   +- Commands -------------------------------------------------------------------+
   | test-connection   Tests network connectivity to a Snowflake Postgres         |
   |                   instance.                                                  |
+  +------------------------------------------------------------------------------+
+  
+  
+  '''
+# ---
+# name: test_help_messages_no_help_flag[skills]
+  '''
+                                                                                  
+   Usage: root skills [OPTIONS] COMMAND [ARGS]...                                 
+                                                                                  
+   Manages coding agent skills for Snowflake CLI.                                 
+                                                                                  
+  +- Options --------------------------------------------------------------------+
+  | --help  -h        Show this message and exit.                                |
+  +------------------------------------------------------------------------------+
+  +- Commands -------------------------------------------------------------------+
+  | install     Installs the Snowflake CLI skill for coding agents.              |
+  | uninstall   Removes Snowflake CLI-managed skills for coding agents.          |
   +------------------------------------------------------------------------------+
   
   

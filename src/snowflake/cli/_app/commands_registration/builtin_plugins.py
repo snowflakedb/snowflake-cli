@@ -33,6 +33,7 @@ from snowflake.cli._plugins.notebook import plugin_spec as notebook_plugin_spec
 from snowflake.cli._plugins.object import plugin_spec as object_plugin_spec
 from snowflake.cli._plugins.plugin import plugin_spec as plugin_plugin_spec
 from snowflake.cli._plugins.postgres import plugin_spec as postgres_plugin_spec
+from snowflake.cli._plugins.skills import plugin_spec as skills_plugin_spec
 from snowflake.cli._plugins.snowpark import plugin_spec as snowpark_plugin_spec
 from snowflake.cli._plugins.spcs import plugin_spec as spcs_plugin_spec
 from snowflake.cli._plugins.sql import plugin_spec as sql_plugin_spec
@@ -71,6 +72,7 @@ def get_builtin_plugin_name_to_plugin_spec():
         "upgrade": upgrade_plugin_spec,
         "feedback": feedback_plugin_spec,
         "postgres": postgres_plugin_spec,
+        "skills": skills_plugin_spec,
     }
 
     return plugin_specs
