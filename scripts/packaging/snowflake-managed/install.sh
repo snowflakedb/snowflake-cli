@@ -31,6 +31,10 @@
 # Keep a pin from being replaced by auto-upgrade (same flag name as snow):
 #   ... | sh -s -- --version 3.29.0 --no-auto-upgrade
 # That writes cli.auto_upgrade = false into the user config.toml.
+#
+# Opt-in skill prompt (hidden behind opt-in flag while in preview):
+#   ... | sh -s -- --enable-skill-install
+#   SNOWFLAKE_CLI_ENABLE_SKILL_INSTALL=1 curl -LsS .../install.sh | sh
 
 # shellcheck shell=dash
 # shellcheck disable=SC3043
@@ -44,6 +48,8 @@ NON_INTERACTIVE=${NON_INTERACTIVE:-""}
 REQUESTED_VERSION=${SNOWFLAKE_CLI_VERSION:-""}
 # 1 = write cli.auto_upgrade = false to the user config.toml (--no-auto-upgrade)
 NO_AUTO_UPGRADE=0
+# Opt-in gate for the interactive coding-agent skill prompt.
+ENABLE_SKILL_INSTALL=${SNOWFLAKE_CLI_ENABLE_SKILL_INSTALL:-""}
 # The download step changes into $TEMP_DIR, so keep the launch directory for
 # resolving a relative XDG_CONFIG_HOME the way the CLI would from this shell.
 INSTALL_CWD=$(pwd)
@@ -198,6 +204,10 @@ parse_args() {
                 ;;
             --no-auto-upgrade)
                 NO_AUTO_UPGRADE=1
+                shift
+                ;;
+            --enable-skill-install)
+                ENABLE_SKILL_INSTALL=1
                 shift
                 ;;
             -h|--help)
@@ -1048,6 +1058,57 @@ suggest_path_update() {
     fi
 }
 
+is_truthy() {
+    case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+        1|true|yes|on) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Matches is_skills_opt_out_set in src/snowflake/cli/_plugins/skills/manager.py:
+# any value outside ("", "0", "false", "no", "off") opts out.
+is_skills_opt_out_set() {
+    case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" in
+        ""|0|false|no|off) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Opt-in interactive prompt to install the bundled Snowflake CLI skill for
+# coding agents. Hidden behind --enable-skill-install or
+# SNOWFLAKE_CLI_ENABLE_SKILL_INSTALL=1. Never installs without explicit user
+# approval, and never fails the CLI install.
+prompt_install_skill() {
+    if ! is_truthy "$ENABLE_SKILL_INSTALL"; then
+        return 0
+    fi
+    if is_skills_opt_out_set "${SNOWFLAKE_CLI_NO_SKILLS:-}"; then
+        return 0
+    fi
+    if [ -n "$NON_INTERACTIVE" ] || [ -n "${CI:-}" ] || [ ! -t 1 ]; then
+        return 0
+    fi
+
+    echo ""
+    printf 'Would you like to install the Snowflake CLI skill for coding agents (Cursor, Codex, Claude Code, Gemini CLI, GitHub Copilot)? [y/N] '
+
+    local reply="N"
+    if [ -e /dev/tty ]; then
+        read -r reply < /dev/tty || reply="N"
+    else
+        read -r reply || reply="N"
+    fi
+    reply=$(printf '%s' "$reply" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+
+    if [ "$reply" = "y" ] || [ "$reply" = "yes" ]; then
+        if ! SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS=true "$BIN_DIR/$BINARY_NAME" skills install; then
+            echo "Warning: Could not install the Snowflake CLI skill. You can install it later with 'snow skills install'." >&2
+        fi
+    else
+        echo "Skipped Snowflake CLI skill installation."
+    fi
+}
+
 # Plain ASCII, and the same wording as the .deb and .rpm installers.
 # Shown only to a person at a terminal: not with NON_INTERACTIVE (which Docker
 # also sets) and not when stdout is a pipe or a file.
@@ -1101,6 +1162,8 @@ main() {
     fi
 
     suggest_path_update
+
+    prompt_install_skill
 
     print_auth_login_hint
 }

@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import platform
+import shlex
 import shutil
 import stat
 import subprocess
@@ -56,15 +57,18 @@ def _repo_os_arch() -> tuple[str, str]:
     return os_name, arch
 
 
-def _write_fake_snow(path: Path, version: str) -> None:
-    path.write_text(f"#!/bin/sh\necho 'Snowflake CLI version: {version}'\n")
+def _write_fake_snow(path: Path, version: str, *, script: str | None = None) -> None:
+    body = script or f"#!/bin/sh\necho 'Snowflake CLI version: {version}'\n"
+    path.write_text(body, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def _tarball_bytes(tmp_path: Path, version: str) -> tuple[bytes, str]:
+def _tarball_bytes(
+    tmp_path: Path, version: str, *, snow_script: str | None = None
+) -> tuple[bytes, str]:
     payload = tmp_path / f"payload-{version}"
     payload.mkdir()
-    _write_fake_snow(payload / "snow", version)
+    _write_fake_snow(payload / "snow", version, script=snow_script)
     archive = tmp_path / f"{version}.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
         tar.add(payload / "snow", arcname="snow")
@@ -81,9 +85,10 @@ def _serve_version_package(
     checksum: str | None = None,
     serve_sig: bool = True,
     package_name: str | None = None,
+    snow_script: str | None = None,
 ) -> str:
     os_name, arch = _repo_os_arch()
-    data, digest = _tarball_bytes(tmp_path, version)
+    data, digest = _tarball_bytes(tmp_path, version, snow_script=snow_script)
     filename = package_name or f"snowflake-cli-{version}-{os_name}-{arch}.tar.gz"
     body = (
         json.dumps(
@@ -127,6 +132,7 @@ def _serve_release(
     checksum: str | None = None,
     serve_sig: bool = True,
     package_name: str | None = None,
+    snow_script: str | None = None,
 ) -> str:
     httpserver.expect_request("/stable_version.txt").respond_with_data(f"{version}\n")
     return _serve_version_package(
@@ -137,6 +143,7 @@ def _serve_release(
         checksum=checksum,
         serve_sig=serve_sig,
         package_name=package_name,
+        snow_script=snow_script,
     )
 
 
@@ -148,7 +155,11 @@ def _test_keys(tmp_path: Path) -> tuple[bytes, Path]:
 
 
 def _run_in_pty(
-    command: list[str], *, env: dict[str, str], cwd: Path | None
+    command: list[str],
+    *,
+    env: dict[str, str],
+    cwd: Path | None,
+    pty_prompt_reply: tuple[bytes, bytes] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run with stdin and stdout on a pseudo-terminal, as a person would."""
     import pty
@@ -160,6 +171,7 @@ def _run_in_pty(
             os.chdir(cwd)
         os.execvpe(command[0], command, env)
     chunks: list[bytes] = []
+    replied = False
     while True:
         ready, _, _ = select.select([fd], [], [], 60)
         if not ready:
@@ -172,6 +184,11 @@ def _run_in_pty(
         if not data:
             break
         chunks.append(data)
+        if pty_prompt_reply is not None and not replied:
+            marker, reply = pty_prompt_reply
+            if marker in b"".join(chunks):
+                os.write(fd, reply)
+                replied = True
     _, status = os.waitpid(pid, 0)
     return subprocess.CompletedProcess(
         command,
@@ -191,6 +208,7 @@ def _run_install(
     check: bool = True,
     cwd: Path | None = None,
     tty: bool = False,
+    pty_prompt_reply: tuple[bytes, bytes] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     home = tmp_path / "home"
     home.mkdir(parents=True, exist_ok=True)
@@ -209,11 +227,16 @@ def _run_install(
     env.pop("SKIP_PATH_PROMPT", None)
     env.pop("DOCKER_ENV", None)
     env.pop("SNOWFLAKE_CLI_VERSION", None)
+    env.pop("CI", None)
+    env.pop("SNOWFLAKE_CLI_NO_SKILLS", None)
+    env.pop("SNOWFLAKE_CLI_ENABLE_SKILL_INSTALL", None)
     if extra_env:
         env.update(extra_env)
     command = ["sh", str(INSTALL_SH), *(args or [])]
     if tty:
-        result = _run_in_pty(command, env=env, cwd=cwd)
+        result = _run_in_pty(
+            command, env=env, cwd=cwd, pty_prompt_reply=pty_prompt_reply
+        )
     else:
         result = subprocess.run(
             command,
@@ -1116,12 +1139,18 @@ def _run_ps1_functions(
         "  . ([scriptblock]::Create($f.Extent.Text))\n"
         "}\n"
         "function Protect-SnowflakeConfigFile { param($Path) }\n"
-        "$script:RequestedVersion = $null; $script:DisableAutoUpgrade = $false\n"
+        "$script:RequestedVersion = $null; $script:DisableAutoUpgrade = $false; "
+        "$script:EnableSkillInstall = $false\n"
     )
     script_file = user_profile.parent / "run.ps1"
     script_file.write_text(loader + body, encoding="utf-8")
     env = os.environ.copy()
     env.pop("SNOWFLAKE_HOME", None)
+    env.pop("CI", None)
+    env.pop("NON_INTERACTIVE", None)
+    env.pop("SNOWFLAKE_CLI_NO_SKILLS", None)
+    env.pop("SNOWFLAKE_CLI_ENABLE_SKILL_INSTALL", None)
+    env.pop("SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS", None)
     env["USERPROFILE"] = str(user_profile)
     env["LOCALAPPDATA"] = str(user_profile / "AppData" / "Local")
     return subprocess.run(
@@ -1249,3 +1278,414 @@ if (Resolve-InstallPackage (New-WindowsManifest @("arm64")) $amd) { exit 1 }
     assert "prefer=snowflake-cli-3.33.0-windows-arm64.tar.gz arch=arm64" in output
     assert "empty=null arch=arm64" in output
     assert "amd64-without-package=null" in output
+
+
+def _recording_snow_script(version: str, log_file: Path, *, exit_code: int = 0) -> str:
+    return (
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then\n'
+        f"  echo 'Snowflake CLI version: {version}'\n"
+        "  exit 0\n"
+        "fi\n"
+        f'printf "%s|flag=%s\\n" "$*" "$SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS" >> "{log_file}"\n'
+        f"exit {exit_code}\n"
+    )
+
+
+@requires_posix_shell
+@requires_interactive_host
+def test_install_sh_does_not_prompt_for_skill_by_default(
+    tmp_path: Path, httpserver: HTTPServer
+):
+    private_pem, pub_file = _test_keys(tmp_path)
+    log_file = tmp_path / "snow-calls.log"
+    _serve_release(
+        httpserver,
+        tmp_path,
+        "3.35.0",
+        private_pem,
+        snow_script=_recording_snow_script("3.35.0", log_file),
+    )
+
+    result = _run_install(
+        tmp_path,
+        httpserver,
+        pub_file,
+        extra_env={"NON_INTERACTIVE": "", "SKIP_PATH_PROMPT": "1"},
+        tty=True,
+    )
+
+    assert "Would you like to install the Snowflake CLI skill" not in result.stdout
+    assert not log_file.exists()
+
+
+@requires_posix_shell
+@requires_interactive_host
+@pytest.mark.parametrize(
+    ("args", "env_override"),
+    [
+        (["--enable-skill-install"], {}),
+        ([], {"SNOWFLAKE_CLI_ENABLE_SKILL_INSTALL": "1"}),
+        (["--enable-skill-install"], {"SNOWFLAKE_CLI_NO_SKILLS": "false"}),
+    ],
+    ids=["cli-flag", "env-var", "falsy-no-skills"],
+)
+def test_install_sh_prompts_and_installs_skill_when_accepted(
+    tmp_path: Path,
+    httpserver: HTTPServer,
+    args: list[str],
+    env_override: dict[str, str],
+):
+    private_pem, pub_file = _test_keys(tmp_path)
+    log_file = tmp_path / "snow-calls.log"
+    _serve_release(
+        httpserver,
+        tmp_path,
+        "3.35.0",
+        private_pem,
+        snow_script=_recording_snow_script("3.35.0", log_file),
+    )
+
+    result = _run_install(
+        tmp_path,
+        httpserver,
+        pub_file,
+        args=args,
+        extra_env={"NON_INTERACTIVE": "", "SKIP_PATH_PROMPT": "1", **env_override},
+        tty=True,
+        pty_prompt_reply=(b"[y/N]", b"y\n"),
+    )
+
+    assert "Would you like to install the Snowflake CLI skill" in result.stdout
+    assert log_file.is_file()
+    assert log_file.read_text(encoding="utf-8").strip() == "skills install|flag=true"
+
+
+@requires_posix_shell
+@requires_interactive_host
+@pytest.mark.parametrize("reply", [b"n\n", b"\n"], ids=["no", "default-enter"])
+def test_install_sh_skips_skill_when_user_declines(
+    tmp_path: Path, httpserver: HTTPServer, reply: bytes
+):
+    private_pem, pub_file = _test_keys(tmp_path)
+    log_file = tmp_path / "snow-calls.log"
+    _serve_release(
+        httpserver,
+        tmp_path,
+        "3.35.0",
+        private_pem,
+        snow_script=_recording_snow_script("3.35.0", log_file),
+    )
+
+    result = _run_install(
+        tmp_path,
+        httpserver,
+        pub_file,
+        args=["--enable-skill-install"],
+        extra_env={"NON_INTERACTIVE": "", "SKIP_PATH_PROMPT": "1"},
+        tty=True,
+        pty_prompt_reply=(b"[y/N]", reply),
+    )
+
+    assert "Would you like to install the Snowflake CLI skill" in result.stdout
+    assert "Skipped Snowflake CLI skill installation." in result.stdout
+    assert not log_file.exists()
+
+
+@requires_posix_shell
+@requires_interactive_host
+def test_install_sh_skill_install_failure_does_not_fail_install(
+    tmp_path: Path, httpserver: HTTPServer
+):
+    private_pem, pub_file = _test_keys(tmp_path)
+    log_file = tmp_path / "snow-calls.log"
+    _serve_release(
+        httpserver,
+        tmp_path,
+        "3.35.0",
+        private_pem,
+        snow_script=_recording_snow_script("3.35.0", log_file, exit_code=1),
+    )
+
+    result = _run_install(
+        tmp_path,
+        httpserver,
+        pub_file,
+        args=["--enable-skill-install"],
+        extra_env={"NON_INTERACTIVE": "", "SKIP_PATH_PROMPT": "1"},
+        tty=True,
+        pty_prompt_reply=(b"[y/N]", b"y\n"),
+    )
+
+    assert result.returncode == 0
+    assert "Could not install the Snowflake CLI skill" in result.stdout
+    assert log_file.is_file()
+
+
+@requires_posix_shell
+@pytest.mark.parametrize(
+    ("extra_env", "tty"),
+    [
+        ({"NON_INTERACTIVE": "1"}, True),
+        ({"NON_INTERACTIVE": "", "CI": "true", "SKIP_PATH_PROMPT": "1"}, True),
+        (
+            {
+                "NON_INTERACTIVE": "",
+                "SNOWFLAKE_CLI_NO_SKILLS": "1",
+                "SKIP_PATH_PROMPT": "1",
+            },
+            True,
+        ),
+        (
+            {
+                "NON_INTERACTIVE": "",
+                "SNOWFLAKE_CLI_NO_SKILLS": "enabled",
+                "SKIP_PATH_PROMPT": "1",
+            },
+            True,
+        ),
+        ({"NON_INTERACTIVE": "", "SKIP_PATH_PROMPT": "1"}, False),
+    ],
+    ids=[
+        "non-interactive",
+        "ci",
+        "no-skills-env",
+        "no-skills-non-falsy",
+        "piped-stdout",
+    ],
+)
+def test_install_sh_skips_skill_prompt_when_suppressed(
+    tmp_path: Path,
+    httpserver: HTTPServer,
+    extra_env: dict[str, str],
+    tty: bool,
+):
+    private_pem, pub_file = _test_keys(tmp_path)
+    log_file = tmp_path / "snow-calls.log"
+    _serve_release(
+        httpserver,
+        tmp_path,
+        "3.35.0",
+        private_pem,
+        snow_script=_recording_snow_script("3.35.0", log_file),
+    )
+
+    result = _run_install(
+        tmp_path,
+        httpserver,
+        pub_file,
+        args=["--enable-skill-install"],
+        extra_env=extra_env,
+        tty=tty,
+    )
+
+    assert "Would you like to install the Snowflake CLI skill" not in result.stdout
+    assert not log_file.exists()
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _write_ps1_recording_snow(
+    tmp_path: Path, log_file: Path, *, exit_code: int = 0
+) -> Path:
+    if sys.platform == "win32":
+        script = tmp_path / "fake-snow.cmd"
+        lines = [
+            "@echo off",
+            f'>>"{log_file}" echo %*^|flag=%SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS%',
+        ]
+        if exit_code != 0:
+            lines.append("echo simulated failure 1>&2")
+        lines.append(f"exit /b {exit_code}")
+        script.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+        return script
+
+    script = tmp_path / "fake-snow"
+    lines = [
+        "#!/bin/sh",
+        (
+            'printf "%s|flag=%s\\n" "$*" '
+            '"${SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS:-}" '
+            f">> {shlex.quote(str(log_file))}"
+        ),
+    ]
+    if exit_code != 0:
+        lines.append('echo "simulated failure" >&2')
+    lines.append(f"exit {exit_code}")
+    script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["-EnableSkillInstall"], ["--enable-skill-install"]],
+    ids=["ps-flag", "posix-flag"],
+)
+def test_install_ps1_parses_enable_skill_install_flag(tmp_path: Path, args: list[str]):
+    shell = _require_powershell()
+    body = "Parse-InstallArgs -ArgList $args\n" '"skill=$script:EnableSkillInstall"\n'
+    result = _run_ps1_functions(shell, body, tmp_path / "profile", args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "skill=True" in result.stdout
+
+
+def test_install_ps1_prompt_install_skill_respects_gates(tmp_path: Path):
+    shell = _require_powershell()
+    log_file = tmp_path / "snow-calls.log"
+    fake_snow = _write_ps1_recording_snow(tmp_path, log_file)
+    body = (
+        f"$cmd = {_ps_quote(str(fake_snow))}\n"
+        "function Read-Host { throw 'should not prompt' }\n"
+        # Default (flag off)
+        "Prompt-InstallSkill $cmd\n"
+        # Opt-in on, suppressed by NON_INTERACTIVE
+        "$script:EnableSkillInstall = $true\n"
+        "$env:NON_INTERACTIVE = '1'\n"
+        "Prompt-InstallSkill $cmd\n"
+        "Remove-Item Env:NON_INTERACTIVE\n"
+        # Suppressed by CI
+        "$env:CI = 'true'\n"
+        "Prompt-InstallSkill $cmd\n"
+        "Remove-Item Env:CI\n"
+        # Suppressed by SNOWFLAKE_CLI_NO_SKILLS (both '1' and any non-falsy value)
+        "$env:SNOWFLAKE_CLI_NO_SKILLS = '1'\n"
+        "Prompt-InstallSkill $cmd\n"
+        "$env:SNOWFLAKE_CLI_NO_SKILLS = 'enabled'\n"
+        "Prompt-InstallSkill $cmd\n"
+        "'gates-ok'\n"
+    )
+    result = _run_ps1_functions(shell, body, tmp_path / "profile")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "gates-ok" in result.stdout
+    assert not log_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("opt_in_via", "reply", "initial_flag", "no_skills"),
+    [
+        ("flag", "y", None, None),
+        ("env", "yes", "false", "false"),
+    ],
+    ids=["cli-flag-unset-env", "env-var-preset-env-and-falsy-opt-out"],
+)
+def test_install_ps1_prompt_install_skill_installs_when_accepted(
+    tmp_path: Path,
+    opt_in_via: str,
+    reply: str,
+    initial_flag: str | None,
+    no_skills: str | None,
+):
+    shell = _require_powershell()
+    log_file = tmp_path / "snow-calls.log"
+    fake_snow = _write_ps1_recording_snow(tmp_path, log_file)
+    setup_lines = [
+        "$ErrorActionPreference = 'Stop'",
+        f"$cmd = {_ps_quote(str(fake_snow))}",
+        "$script:seenPrompt = $null",
+        (
+            "function Read-Host { param([string]$Prompt) "
+            f"$script:seenPrompt = $Prompt; return {_ps_quote(reply)} }}"
+        ),
+    ]
+    if opt_in_via == "flag":
+        setup_lines.append("$script:EnableSkillInstall = $true")
+    else:
+        setup_lines.append("$env:SNOWFLAKE_CLI_ENABLE_SKILL_INSTALL = '1'")
+    if no_skills is not None:
+        setup_lines.append(f"$env:SNOWFLAKE_CLI_NO_SKILLS = {_ps_quote(no_skills)}")
+    if initial_flag is not None:
+        setup_lines.append(
+            "$env:SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS = "
+            f"{_ps_quote(initial_flag)}"
+        )
+    setup_lines.extend(
+        [
+            "Prompt-InstallSkill $cmd",
+            '"prompt=$script:seenPrompt"',
+            '"flag_present=$(Test-Path Env:SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS)"',
+            '"flag_value=$env:SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS"',
+            '"eap=$ErrorActionPreference"',
+        ]
+    )
+    result = _run_ps1_functions(
+        shell, "\n".join(setup_lines) + "\n", tmp_path / "profile"
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Would you like to install the Snowflake CLI skill" in result.stdout
+    assert "Skipped Snowflake CLI skill installation." not in result.stdout
+    assert "Could not install the Snowflake CLI skill" not in result.stdout
+    assert "eap=Stop" in result.stdout
+    assert log_file.is_file()
+    assert log_file.read_text(encoding="utf-8").strip() == "skills install|flag=true"
+    if initial_flag is None:
+        assert "flag_present=False" in result.stdout
+    else:
+        assert "flag_present=True" in result.stdout
+        assert f"flag_value={initial_flag}" in result.stdout
+
+
+@pytest.mark.parametrize("reply", ["n", ""], ids=["no", "default-enter"])
+def test_install_ps1_prompt_install_skill_skips_when_declined(
+    tmp_path: Path, reply: str
+):
+    shell = _require_powershell()
+    log_file = tmp_path / "snow-calls.log"
+    fake_snow = _write_ps1_recording_snow(tmp_path, log_file)
+    body = (
+        f"$cmd = {_ps_quote(str(fake_snow))}\n"
+        "$script:EnableSkillInstall = $true\n"
+        "$script:seenPrompt = $null\n"
+        "function Read-Host { param([string]$Prompt) "
+        f"$script:seenPrompt = $Prompt; return {_ps_quote(reply)} }}\n"
+        "Prompt-InstallSkill $cmd\n"
+        '"prompt=$script:seenPrompt"\n'
+    )
+    result = _run_ps1_functions(shell, body, tmp_path / "profile")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Would you like to install the Snowflake CLI skill" in result.stdout
+    assert "Skipped Snowflake CLI skill installation." in result.stdout
+    assert not log_file.exists()
+
+
+@pytest.mark.parametrize(
+    "initial_flag", [None, "false"], ids=["flag-unset", "flag-preset"]
+)
+def test_install_ps1_prompt_install_skill_warns_and_restores_on_failure(
+    tmp_path: Path, initial_flag: str | None
+):
+    shell = _require_powershell()
+    log_file = tmp_path / "snow-calls.log"
+    fake_snow = _write_ps1_recording_snow(tmp_path, log_file, exit_code=1)
+    lines = [
+        "$ErrorActionPreference = 'Stop'",
+        f"$cmd = {_ps_quote(str(fake_snow))}",
+        "$script:EnableSkillInstall = $true",
+        "function Read-Host { param([string]$Prompt) return 'y' }",
+    ]
+    if initial_flag is not None:
+        lines.append(
+            "$env:SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS = "
+            f"{_ps_quote(initial_flag)}"
+        )
+    lines.extend(
+        [
+            "Prompt-InstallSkill $cmd",
+            '"flag_present=$(Test-Path Env:SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS)"',
+            '"flag_value=$env:SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS"',
+            '"eap=$ErrorActionPreference"',
+        ]
+    )
+    result = _run_ps1_functions(shell, "\n".join(lines) + "\n", tmp_path / "profile")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Warning: Could not install the Snowflake CLI skill" in result.stdout
+    assert "eap=Stop" in result.stdout
+    assert log_file.is_file()
+    assert log_file.read_text(encoding="utf-8").strip() == "skills install|flag=true"
+    if initial_flag is None:
+        assert "flag_present=False" in result.stdout
+    else:
+        assert "flag_present=True" in result.stdout
+        assert f"flag_value={initial_flag}" in result.stdout

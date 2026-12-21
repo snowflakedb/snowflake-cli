@@ -50,6 +50,8 @@ $ManifestSigName = "manifest.json.sig"
 $script:RequestedVersion = $env:SNOWFLAKE_CLI_VERSION
 # $true = write cli.auto_upgrade = false to the user config.toml (-NoAutoUpgrade)
 $script:DisableAutoUpgrade = $false
+# Opt-in gate for the interactive coding-agent skill prompt (-EnableSkillInstall / SNOWFLAKE_CLI_ENABLE_SKILL_INSTALL).
+$script:EnableSkillInstall = $false
 # RSA-4096 n/e matching managed_manifest.pub.pem (PowerShell 5.1 has no ImportFromPem).
 $ManifestModulusB64 = "mecfO6u7BbYw16AHXhDyMOGlJop5LZ08eZrsVswXlps+19CtIEJQQJZPjTKDAqDay0+TpNfj0ErberXW4pRlWTHV1IsRrMBZQwj+Rx7wfcIBCnctMvXVinCTQxDCG6QVEIvyntSi/shju7ktWeONGT4deCy7ZnTnE2abtK8sre+sbNAy5UbPiiAWULcoXmmpI/upQhGWDYsugMGdUQAmaA3u/QzoH/PwH8pClZWUJfbid05U51rUV6WzScb6PZP0PK9JYcSVTHZscmGCYkY3LrlCNZ+zMy1JCnp2B0cWzwaHoHFBmAACUMJLHz1NtQyRbHcLekKSgr5CIMMNIZmVrDYYTrGxnqfph6RMCVBd1RuzcXSVZhxTI2o93r0GR/7J+tr1GmY003dfuuWlHsBa+zKA8NyJDCnq7atW96AnnH78VQ+PuwMxEzmkgbi50lmAtGZuBpRtQn5ySWnaVKG1S2qBnPgiPWLJ7r7cViK0ZL5Mk8z0hkLXBDlop9MVea9LV9x1evFDkgoC49Gn5g4ZyqwTODl1tnE7/i47SKfqZl6lTnhbYLlUYYGt1pFmOp8w98ycCNynSFwAKKPr48FJuUCg4ucODyWnSw5d7xVnaUbqiHCj7QgPGWR5ssyFnlYHJD8os319nd/0xgvopeeXnPViy3zvEUsQyDblLYH2jQM="
 $ManifestExponentB64 = "AQAB"
@@ -155,6 +157,9 @@ function Parse-InstallArgs {
             }
             '^(?i)(--no-auto-upgrade|-NoAutoUpgrade)$' {
                 $script:DisableAutoUpgrade = $true
+            }
+            '^(?i)(--enable-skill-install|-EnableSkillInstall)$' {
+                $script:EnableSkillInstall = $true
             }
             default {
                 Write-ErrorMsg "Unknown option: $arg"
@@ -456,6 +461,82 @@ function Test-NonInteractive {
 
 function Test-SkipPathPrompt {
     return [string]::IsNullOrEmpty($env:SKIP_PATH_PROMPT) -eq $false
+}
+
+function Test-TruthyValue {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return $false
+    }
+    return ($Value.Trim().ToLowerInvariant() -in @("1", "true", "yes", "on"))
+}
+
+# Matches is_skills_opt_out_set in src/snowflake/cli/_plugins/skills/manager.py:
+# any value outside ("", "0", "false", "no", "off") opts out.
+function Test-SkillsOptOut {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return $false
+    }
+    return ($Value.Trim().ToLowerInvariant() -notin @("0", "false", "no", "off"))
+}
+
+# Opt-in interactive prompt to install the bundled Snowflake CLI skill for
+# coding agents. Hidden behind -EnableSkillInstall / --enable-skill-install or
+# SNOWFLAKE_CLI_ENABLE_SKILL_INSTALL=1. Never installs without explicit user
+# approval, and never fails the CLI install.
+function Prompt-InstallSkill {
+    param([string]$SnowCmd)
+
+    $enabled = $script:EnableSkillInstall -or (Test-TruthyValue $env:SNOWFLAKE_CLI_ENABLE_SKILL_INSTALL)
+    if (-not $enabled) {
+        return
+    }
+    if (Test-SkillsOptOut $env:SNOWFLAKE_CLI_NO_SKILLS) {
+        return
+    }
+    if ((Test-NonInteractive) -or (-not [string]::IsNullOrEmpty($env:CI))) {
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace($SnowCmd) -or (-not (Test-Path -LiteralPath $SnowCmd))) {
+        return
+    }
+
+    Write-Host ""
+    try {
+        $response = Read-Host "Would you like to install the Snowflake CLI skill for coding agents (Cursor, Codex, Claude Code, Gemini CLI, GitHub Copilot)? [y/N]"
+    }
+    catch {
+        return
+    }
+
+    if ($response -match '^\s*(?i)y(es)?\s*$') {
+        $prevFlag = $env:SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS
+        $previousErrorAction = $ErrorActionPreference
+        try {
+            $env:SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS = "true"
+            $ErrorActionPreference = "Continue"
+            & $SnowCmd skills install
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "Warning: Could not install the Snowflake CLI skill. You can install it later with 'snow skills install'." -ForegroundColor Yellow
+            }
+        }
+        catch {
+            Write-Host "Warning: Could not install the Snowflake CLI skill. You can install it later with 'snow skills install'." -ForegroundColor Yellow
+        }
+        finally {
+            $ErrorActionPreference = $previousErrorAction
+            if ($null -eq $prevFlag) {
+                Remove-Item Env:SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS -ErrorAction SilentlyContinue
+            }
+            else {
+                $env:SNOWFLAKE_CLI_FEATURES_ENABLE_SKILLS_COMMANDS = $prevFlag
+            }
+        }
+    }
+    else {
+        Write-Host "Skipped Snowflake CLI skill installation."
+    }
 }
 
 function Add-ToPath {
@@ -762,6 +843,8 @@ function Invoke-SnowflakeCliInstall {
                 exit 1
             }
         }
+
+        Prompt-InstallSkill $cmdShim
 
         Write-Host ""
         Write-Host "Installation complete!" -ForegroundColor Green
