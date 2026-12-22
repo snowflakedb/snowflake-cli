@@ -23,6 +23,7 @@ tests/test_login_retry.py
 tests/test_oauth.py
 tests/test_workload_identity.py
 tests/test_connection.py
+tests/connection
 tests/test_connection_diagnostic.py
 tests/auth
 

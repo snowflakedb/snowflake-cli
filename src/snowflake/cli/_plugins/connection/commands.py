@@ -656,6 +656,7 @@ def test(
     # Test connection
     cli_context = get_cli_context()
     conn_ctx = cli_context.connection_context
+    metrics = cli_context.metrics
 
     # The connector's `enable_diag=True` runs ConnectionDiagnostic during
     # connect() — a silent multi-second probe of every endpoint. Only surface
@@ -664,26 +665,31 @@ def test(
     if conn_ctx.enable_diag and print_diag:
         cli_console.message("Running connector connectivity probe...")
 
-    conn = cli_context.connection
+    with metrics.span("cmd.connection.test.validate"):
+        conn = cli_context.connection
 
-    # Test session attributes
-    om = ObjectManager()
-    try:
-        # "use database" operation changes schema to default "public",
-        # so to test schema set up by user we need to copy it here:
-        schema = conn.schema
+        # Test session attributes
+        om = ObjectManager()
+        try:
+            # "use database" operation changes schema to default "public",
+            # so to test schema set up by user we need to copy it here:
+            schema = conn.schema
 
-        if conn.role:
-            om.use(object_type=ObjectType.ROLE, name=f'"{conn.role}"')
-        if conn.database:
-            om.use(object_type=ObjectType.DATABASE, name=f'"{conn.database}"')
-        if schema:
-            om.use(object_type=ObjectType.SCHEMA, name=f'"{schema}"')
-        if conn.warehouse:
-            om.use(object_type=ObjectType.WAREHOUSE, name=f'"{conn.warehouse}"')
+            if conn.role:
+                with metrics.span("cmd.connection.test.validate.role"):
+                    om.use(object_type=ObjectType.ROLE, name=f'"{conn.role}"')
+            if conn.database:
+                with metrics.span("cmd.connection.test.validate.database"):
+                    om.use(object_type=ObjectType.DATABASE, name=f'"{conn.database}"')
+            if schema:
+                with metrics.span("cmd.connection.test.validate.schema"):
+                    om.use(object_type=ObjectType.SCHEMA, name=f'"{schema}"')
+            if conn.warehouse:
+                with metrics.span("cmd.connection.test.validate.warehouse"):
+                    om.use(object_type=ObjectType.WAREHOUSE, name=f'"{conn.warehouse}"')
 
-    except ProgrammingError as err:
-        raise ClickException(str(err))
+        except ProgrammingError as err:
+            raise CliError(str(err))
 
     result = {
         "Connection name": conn_ctx.connection_name,
@@ -731,44 +737,51 @@ def _connection_test_with_diag(
     Intermediate messages are force-muted for JSON/CSV by the global
     context, so they are safe to emit whenever `print_to_stdout` is true.
     """
+    metrics = get_cli_context().metrics
     if print_to_stdout:
         cli_console.message("Fetching allowlist from Snowflake...")
 
-    report = run_diagnostic(
-        conn=conn,
-        allowlist_path=conn_ctx.diag_allowlist_path,
-        on_start=(
-            (
-                lambda n: cli_console.message(
-                    f"Discovered {n} endpoint(s). Running diagnostics..."
+    with metrics.span("cmd.connection.test.process"):
+        report = run_diagnostic(
+            conn=conn,
+            allowlist_path=conn_ctx.diag_allowlist_path,
+            on_start=(
+                (
+                    lambda n: cli_console.message(
+                        f"Discovered {n} endpoint(s). Running diagnostics..."
+                    )
                 )
-            )
-            if print_to_stdout
-            else _noop
-        ),
-        on_skip=(
-            (lambda n: cli_console.message(f"Skipping {n} non-resolvable pattern(s)."))
-            if print_to_stdout
-            else _noop
-        ),
-        on_check=(
-            (lambda c: cli_console.message(status_line(c)))
-            if print_to_stdout
-            else _noop
-        ),
-    )
+                if print_to_stdout
+                else _noop
+            ),
+            on_skip=(
+                (
+                    lambda n: cli_console.message(
+                        f"Skipping {n} non-resolvable pattern(s)."
+                    )
+                )
+                if print_to_stdout
+                else _noop
+            ),
+            on_check=(
+                (lambda c: cli_console.message(status_line(c)))
+                if print_to_stdout
+                else _noop
+            ),
+        )
 
     if print_to_stdout:
         cli_console.message("Inspecting network policies...")
-    policy = collect_network_policy(conn, user=conn.user)
+    with metrics.span("cmd.connection.test.fetch"):
+        policy = collect_network_policy(conn, user=conn.user)
 
-    if conn_ctx.enable_diag and conn_ctx.diag_log_path:
-        try:
-            append_diagnostic_report(conn_ctx.diag_log_path, report, policy)
-        except OSError as exc:
-            raise CliError(
-                f"Could not append diagnostic report to {conn_ctx.diag_log_path}: {exc}"
-            ) from exc
+        if conn_ctx.enable_diag and conn_ctx.diag_log_path:
+            try:
+                append_diagnostic_report(conn_ctx.diag_log_path, report, policy)
+            except OSError as exc:
+                raise CliError(
+                    f"Could not append diagnostic report to {conn_ctx.diag_log_path}: {exc}"
+                ) from exc
 
     if not print_to_stdout:
         return ObjectResult(connection_summary)

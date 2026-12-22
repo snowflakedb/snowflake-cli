@@ -94,9 +94,10 @@ def test_silent_auth_emits_open_as_root(mock_om, mock_connect, runner):
     spans.assert_absent("core.connection.oidc_token")
 
 
-@mock.patch("snowflake.cli._plugins.connection.commands.ObjectManager")
-def test_externalbrowser_open_stays_root_without_a_phase(mock_om, mock_connect, runner):
-    result = runner.invoke(["connection", "test", "--authenticator", "externalbrowser"])
+def test_externalbrowser_open_stays_root_without_a_phase(mock_connect, runner):
+    result = runner.invoke(
+        ["object", "list", "warehouse", "--authenticator", "externalbrowser"]
+    )
     assert result.exit_code == 0, result.output
 
     spans = _connection_spans_from_result(mock_connect.mocked_ctx)
