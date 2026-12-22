@@ -273,33 +273,44 @@ def deploy(
     every stage specified in definitions.
     """
     cli_context = get_cli_context()
-    pd = _get_v2_project_definition(cli_context)
+    metrics = cli_context.metrics
 
-    snowpark_entities = get_snowpark_entities(pd)
-    project_paths = SnowparkProjectPaths(
-        project_root=cli_context.project_root,
-    )
+    with metrics.span("cmd.snowpark.deploy.validate"):
+        pd = _get_v2_project_definition(cli_context)
 
-    with cli_console.phase("Performing initial validation"):
-        if not snowpark_entities:
-            raise ClickException(
-                "No procedures or functions were specified in the project definition."
-            )
-        validate_all_artifacts_exists(
-            project_paths=project_paths, snowpark_entities=snowpark_entities
+        snowpark_entities = get_snowpark_entities(pd)
+        project_paths = SnowparkProjectPaths(
+            project_root=cli_context.project_root,
         )
+
+        with cli_console.phase("Performing initial validation"):
+            if not snowpark_entities:
+                raise CliError(
+                    "No procedures or functions were specified in the project definition."
+                )
+            validate_all_artifacts_exists(
+                project_paths=project_paths, snowpark_entities=snowpark_entities
+            )
 
     # Validate current state
-    with cli_console.phase("Checking remote state"):
+    with (
+        cli_console.phase("Checking remote state"),
+        metrics.span("cmd.snowpark.deploy.resolve"),
+    ):
         om = ObjectManager()
-        _check_if_all_defined_integrations_exists(om, snowpark_entities)
-        existing_objects = (
-            {}
-            if force_replace
-            else check_for_existing_objects(om, replace, snowpark_entities)
-        )
+        with metrics.span("cmd.snowpark.deploy.resolve.integrations"):
+            _check_if_all_defined_integrations_exists(om, snowpark_entities)
+        with metrics.span("cmd.snowpark.deploy.resolve.existing_objects"):
+            existing_objects = (
+                {}
+                if force_replace
+                else check_for_existing_objects(om, replace, snowpark_entities)
+            )
 
-    with cli_console.phase("Preparing required stages and artifacts"):
+    with (
+        cli_console.phase("Preparing required stages and artifacts"),
+        metrics.span("cmd.snowpark.deploy.upload"),
+    ):
         entities_to_imports_map, stages_to_artifact_map = build_artifacts_mappings(
             project_paths=project_paths,
             snowpark_entities=snowpark_entities,
@@ -308,24 +319,29 @@ def deploy(
         create_stages_and_upload_artifacts(stages_to_artifact_map, prune=prune)
 
     # Create snowpark entities
-    with cli_console.phase("Creating Snowpark entities"):
+    with (
+        cli_console.phase("Creating Snowpark entities"),
+        metrics.span("cmd.snowpark.deploy.provision"),
+    ):
         snowpark_manager = SnowparkObjectManager()
-        snowflake_dependencies = _read_snowflake_requirements_file(
-            project_paths.snowflake_requirements
-        )
-        artifact_repository_requirements = _read_artifact_repository_requirements(
-            project_paths=project_paths, snowpark_entities=snowpark_entities
-        )
-        deploy_status = []
-        for entity in snowpark_entities.values():
-            operation_result = snowpark_manager.deploy_entity(
-                entity=entity,
-                existing_objects=existing_objects,
-                snowflake_dependencies=snowflake_dependencies,
-                entities_to_artifact_map=entities_to_imports_map,
-                artifact_repository_requirements=artifact_repository_requirements,
+        with metrics.span("cmd.snowpark.deploy.provision.requirements"):
+            snowflake_dependencies = _read_snowflake_requirements_file(
+                project_paths.snowflake_requirements
             )
-            deploy_status.append(operation_result)
+            artifact_repository_requirements = _read_artifact_repository_requirements(
+                project_paths=project_paths, snowpark_entities=snowpark_entities
+            )
+        deploy_status = []
+        with metrics.span("cmd.snowpark.deploy.provision.entities"):
+            for entity in snowpark_entities.values():
+                operation_result = snowpark_manager.deploy_entity(
+                    entity=entity,
+                    existing_objects=existing_objects,
+                    snowflake_dependencies=snowflake_dependencies,
+                    entities_to_artifact_map=entities_to_imports_map,
+                    artifact_repository_requirements=artifact_repository_requirements,
+                )
+                deploy_status.append(operation_result)
 
     return CollectionResult(deploy_status)
 
@@ -381,17 +397,22 @@ def create_stages_and_upload_artifacts(
     stages_to_artifact_map: StageToArtifactMapping, prune: bool
 ):
     stage_manager = StageManager()
+    metrics = get_cli_context().metrics
     if prune:
-        # snowflake.cli._plugins.snowpark.snowpark_project_paths.Artifact class assumes that "stage"
-        # is a stage object, not path on stage - whole stage is managed by snowpark - it can be removed
-        for stage in stages_to_artifact_map.keys():
-            cli_console.step(f"Removing contents of stage {stage}")
-            stage_manager.remove(stage, path="")
+        with metrics.span("cmd.snowpark.deploy.upload.prune"):
+            # snowflake.cli._plugins.snowpark.snowpark_project_paths.Artifact class assumes that "stage"
+            # is a stage object, not path on stage - whole stage is managed by snowpark - it can be removed
+            for stage in stages_to_artifact_map.keys():
+                cli_console.step(f"Removing contents of stage {stage}")
+                stage_manager.remove(stage, path="")
 
     for stage, artifacts in stages_to_artifact_map.items():
         cli_console.step(f"Creating (if not exists) stage: {stage}")
         stage = FQN.from_stage(stage).using_context()
-        stage_manager.create(fqn=stage, comment="deployments managed by Snowflake CLI")
+        with metrics.span("cmd.snowpark.deploy.upload.stage"):
+            stage_manager.create(
+                fqn=stage, comment="deployments managed by Snowflake CLI"
+            )
         for artifact in artifacts:
             post_build_path = artifact.post_build_path
             cli_console.step(
