@@ -33,6 +33,25 @@ from snowflake.cli._app.cli_app import _connector_version
 from typer.core import TyperArgument, TyperOption
 
 
+def test_copy_keeps_local_glob_in_sys_argv(app_factory, tmp_path, monkeypatch):
+    from snowflake.cli._plugins.stage import commands
+
+    monkeypatch.chdir(tmp_path)
+    for name in ("one.txt", "two.txt"):
+        (tmp_path / name).touch()
+    # Explicit args (including CliRunner) bypass Click's Windows expansion.
+    monkeypatch.setattr(sys, "argv", ["snow", "stage", "copy", "*.txt", "@stage"])
+    app = app_factory.create_or_get_app()
+    with mock.patch.object(
+        commands, "_put", return_value=commands.CollectionResult([])
+    ) as put:
+        app(standalone_mode=False)
+
+    put.assert_called_once()
+    assert put.call_args.kwargs["source_path"] == Path("*.txt")
+    assert put.call_args.kwargs["destination_path"] == "@stage"
+
+
 def test_help_option(runner):
     result = runner.invoke(["--help"])
     assert result.exit_code == 0
