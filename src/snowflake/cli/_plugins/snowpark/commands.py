@@ -747,72 +747,90 @@ def build(
         )
 
     cli_context = get_cli_context()
-    pd = _get_v2_project_definition(cli_context)
+    metrics = cli_context.metrics
 
-    project_paths = SnowparkProjectPaths(
-        project_root=cli_context.project_root,
-    )
+    with metrics.span("cmd.snowpark.build.validate.project"):
+        pd = _get_v2_project_definition(cli_context)
 
-    anaconda_packages_manager = AnacondaPackagesManager()
+        project_paths = SnowparkProjectPaths(
+            project_root=cli_context.project_root,
+        )
 
-    # Clean up bundle root
-    project_paths.remove_up_bundle_root()
+        anaconda_packages_manager = AnacondaPackagesManager()
 
-    # Resolve dependencies
+    with metrics.span("cmd.snowpark.build.cleanup.bundle"):
+        # Clean up bundle root
+        project_paths.remove_up_bundle_root()
+
     if skip_dependencies:
-        snowpark_entities = get_snowpark_entities(pd)
-        _warn_if_skip_dependencies_leaves_no_packages(snowpark_entities, project_paths)
-        _remove_files_left_by_previous_build(project_paths)
-    elif requirements_source := package_utils.resolve_requirements_source(
-        requirements_file=project_paths.requirements,
-        pyproject_file=project_paths.pyproject,
-    ):
-        with (
-            cli_console.phase(
-                f"Resolving dependencies from {requirements_source.file_name}"
-            ),
-            SecurePath.temporary_directory() as temp_deps_dir,
-        ):
-            anaconda_packages = (
-                AnacondaPackages.empty()
-                if ignore_anaconda
-                else anaconda_packages_manager.find_packages_available_in_snowflake_anaconda()
+        with metrics.span("cmd.snowpark.build.validate.requirements"):
+            snowpark_entities = get_snowpark_entities(pd)
+            _warn_if_skip_dependencies_leaves_no_packages(
+                snowpark_entities, project_paths
             )
-            download_result = package_utils.download_unavailable_packages(
-                requirements=requirements_source.requirements,
-                target_dir=temp_deps_dir,
-                anaconda_packages=anaconda_packages,
-                skip_version_check=skip_version_check,
-                pip_index_url=index_url,
+        with metrics.span("cmd.snowpark.build.cleanup.leftovers"):
+            _remove_files_left_by_previous_build(project_paths)
+    else:
+        with metrics.span("cmd.snowpark.build.validate.requirements"):
+            requirements_source = package_utils.resolve_requirements_source(
+                requirements_file=project_paths.requirements,
+                pyproject_file=project_paths.pyproject,
             )
-
-            log.info("Checking to see if packages have shared (.so/.dll) libraries...")
-            if package_utils.detect_and_log_shared_libraries(
-                download_result.downloaded_packages_details
+        if requirements_source:
+            with (
+                cli_console.phase(
+                    f"Resolving dependencies from {requirements_source.file_name}"
+                ),
+                SecurePath.temporary_directory() as temp_deps_dir,
             ):
-                if not allow_shared_libraries:
-                    raise ClickException(
-                        "Some packages contain shared (.so/.dll) libraries. "
-                        "Try again with --allow-shared-libraries."
+                with metrics.span("cmd.snowpark.build.resolve"):
+                    anaconda_packages = (
+                        AnacondaPackages.empty()
+                        if ignore_anaconda
+                        else anaconda_packages_manager.find_packages_available_in_snowflake_anaconda()
                     )
-            if download_result.anaconda_packages:
-                anaconda_packages.write_requirements_file_in_snowflake_format(  # type: ignore
-                    file_path=project_paths.snowflake_requirements,
-                    requirements=download_result.anaconda_packages,
-                )
+                with metrics.span("cmd.snowpark.build.fetch"):
+                    download_result = package_utils.download_unavailable_packages(
+                        requirements=requirements_source.requirements,
+                        target_dir=temp_deps_dir,
+                        anaconda_packages=anaconda_packages,
+                        skip_version_check=skip_version_check,
+                        pip_index_url=index_url,
+                    )
 
-            if any(temp_deps_dir.path.iterdir()):
-                dep_artifact = project_paths.get_dependencies_artifact()
-                cli_console.step(f"Creating {dep_artifact.path.name}")
-                zip_dir(
-                    source=temp_deps_dir.path,
-                    dest_zip=dep_artifact.post_build_path,
-                )
-            else:
-                cli_console.step(f"No external dependencies.")
+                with metrics.span("cmd.snowpark.build.build.dependencies"):
+                    log.info(
+                        "Checking to see if packages have shared (.so/.dll) libraries..."
+                    )
+                    if package_utils.detect_and_log_shared_libraries(
+                        download_result.downloaded_packages_details
+                    ):
+                        if not allow_shared_libraries:
+                            raise CliError(
+                                "Some packages contain shared (.so/.dll) libraries. "
+                                "Try again with --allow-shared-libraries."
+                            )
+                    if download_result.anaconda_packages:
+                        anaconda_packages.write_requirements_file_in_snowflake_format(  # type: ignore
+                            file_path=project_paths.snowflake_requirements,
+                            requirements=download_result.anaconda_packages,
+                        )
+
+                    if any(temp_deps_dir.path.iterdir()):
+                        dep_artifact = project_paths.get_dependencies_artifact()
+                        cli_console.step(f"Creating {dep_artifact.path.name}")
+                        zip_dir(
+                            source=temp_deps_dir.path,
+                            dest_zip=dep_artifact.post_build_path,
+                        )
+                    else:
+                        cli_console.step(f"No external dependencies.")
 
     artifacts = set()
-    with cli_console.phase("Preparing artifacts for source code"):
+    with (
+        cli_console.phase("Preparing artifacts for source code"),
+        metrics.span("cmd.snowpark.build.build.artifacts"),
+    ):
         for entity in get_snowpark_entities(pd).values():
             artifacts.update(
                 map_path_mapping_to_artifact(project_paths, entity.artifacts)
