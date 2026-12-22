@@ -41,10 +41,6 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.define-matrix.outputs.os) }}
         python-version: ${{ fromJSON(needs.define-matrix.outputs.python) }}
-        # Temporary OOM workaround. Remove once a larger runner is available (Lift RITM0684143).
-        exclude:
-          - os: ubuntu-latest
-            python-version: "3.13"
     if: |
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
@@ -52,7 +48,7 @@ jobs:
       github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/test_trusted.yaml
     with:
-      runs-on: ${{ matrix.os }}
+      runs-on: ${{ (github.repository_owner == 'snowflake-eng' && matrix.os == 'ubuntu-latest' && contains(fromJSON('["3.13", "3.14"]'), matrix.python-version)) && 'ubuntu-latest-4-cores' || matrix.os }}
       python-version: ${{ matrix.python-version }}
       python-env: integration
       # Excludes nativeapp, which runs in the parallel `integration-nativeapp` job below.
