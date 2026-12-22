@@ -33,14 +33,33 @@ from snowflake.cli._app.cli_app import _connector_version
 from typer.core import TyperArgument, TyperOption
 
 
-def test_copy_keeps_local_glob_in_sys_argv(app_factory, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "argv, expected",
+    [
+        (["--config-file", "custom.toml", "stage", "copy"], True),
+        (["--config-file=custom.toml", "--no-auto-upgrade", "stage", "copy"], True),
+        (["--config-file", "stage", "copy"], False),
+        (["stage", "list-files"], False),
+        (["sql", "-q", "stage", "copy"], False),
+    ],
+)
+def test_stage_copy_command_detection(argv, expected):
+    from snowflake.cli._app.main_typer import _is_stage_copy
+
+    assert _is_stage_copy(argv) is expected
+
+
+@pytest.mark.parametrize("pattern", ["*.txt", "sites/**"])
+def test_copy_keeps_local_glob_in_sys_argv(app_factory, tmp_path, monkeypatch, pattern):
     from snowflake.cli._plugins.stage import commands
 
     monkeypatch.chdir(tmp_path)
+    directory = tmp_path / Path(pattern).parent
+    directory.mkdir(exist_ok=True)
     for name in ("one.txt", "two.txt"):
-        (tmp_path / name).touch()
+        (directory / name).touch()
     # Explicit args (including CliRunner) bypass Click's Windows expansion.
-    monkeypatch.setattr(sys, "argv", ["snow", "stage", "copy", "*.txt", "@stage"])
+    monkeypatch.setattr(sys, "argv", ["snow", "stage", "copy", pattern, "@stage"])
     app = app_factory.create_or_get_app()
     with mock.patch.object(
         commands, "_put", return_value=commands.CollectionResult([])
@@ -48,7 +67,7 @@ def test_copy_keeps_local_glob_in_sys_argv(app_factory, tmp_path, monkeypatch):
         app(standalone_mode=False)
 
     put.assert_called_once()
-    assert put.call_args.kwargs["source_path"] == Path("*.txt")
+    assert put.call_args.kwargs["source_path"] == Path(pattern)
     assert put.call_args.kwargs["destination_path"] == "@stage"
 
 
