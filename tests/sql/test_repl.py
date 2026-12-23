@@ -1613,6 +1613,40 @@ def test_repl_option_output_file_spools_without_spool_command(
     assert "!spool" not in result.output
 
 
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_repl_option_log_file_writes_repl_logs(
+    mock_execute, mock_cursor, runner, tmp_path
+):
+    """-o log_file routes interactive REPL logs to the specified file."""
+    import logging
+
+    def _execute_and_log(*args, **kwargs):
+        logging.getLogger("snowflake.cli._plugins.sql").info("repl log marker")
+        return [mock_cursor(rows=[("1",)], columns=["1"])]
+
+    mock_execute.side_effect = _execute_and_log
+    log_file = tmp_path / "repl.log"
+    prompts = iter(("select 1;", "exit"))
+    with mock.patch(
+        "snowflake.cli._plugins.sql.repl.Repl._initialize_connection"
+    ), mock.patch(
+        "snowflake.cli._plugins.sql.repl.Repl.repl_prompt",
+        side_effect=lambda *args, **kwargs: next(prompts, "exit"),
+    ):
+        result = runner.invoke(
+            [
+                "sql",
+                "--no-prompt-exit-repl",
+                "-o",
+                f"log_file={log_file}",
+            ],
+            env={"SNOWFLAKE_CLI_AUTO_COMPLETION": "false"},
+        )
+    assert result.exit_code == 0, result.output
+    assert "| 1 |" in result.output
+    assert "repl log marker" in log_file.read_text(encoding="utf-8")
+
+
 def _run_spooled_repl(repl, spool, *inputs):
     monotonic_values = [0.0, 0.5] * (len(inputs) + 2)
     try:

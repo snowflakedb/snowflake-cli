@@ -188,6 +188,13 @@ the result stays parseable. One `!set` changes one option.
 `!set output_file=<path>` opens the same file as `!spool <path>`, and
 `!spool off` closes it. To spool from the start of a run, pass
 `-o output_file=<path>`.
+To write CLI logs for a single run to a specific file without changing
+`[cli.logs]` in `config.toml`, pass `-o log_file=<path>`. Logs are appended to
+`<path>` without log rotation, missing parent directories are created
+automatically, and file logging is enabled for that run even if
+`save_logs = false` in `config.toml`. `<path>` must be a file path (passing a
+directory fails with an error); an empty `log_file` keeps the configured
+`[cli.logs]` location.
 To hide query results on the terminal from the start of a run, pass
 `-o quiet=true`. It accepts the same values as `!set quiet`, and an open
 spool file still receives the results.

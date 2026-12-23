@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
+import logging
 import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -446,7 +448,260 @@ def test_sql_option_unknown_key_runs_no_sql(mock_execute, mock_connect, runner):
     result = runner.invoke(["sql", "-q", "select 1 as n", "-o", "header=false"])
     assert result.exit_code != 0
     assert "Unknown option 'header'." in result.output
+    assert "log_file" in result.output
     mock_execute.assert_not_called()
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_log_file_writes_logs_without_changing_config(
+    mock_execute, mock_connect, runner, mock_cursor, tmp_path
+):
+    cfg = tmp_path / "config.toml"
+    default_logs = tmp_path / "default_logs"
+    cfg.write_text(
+        f'[cli.logs]\nsave_logs = false\npath = "{default_logs.as_posix()}"\nlevel = "info"\n',
+        encoding="utf-8",
+    )
+    cfg.chmod(0o600)
+    original_cfg = cfg.read_text(encoding="utf-8")
+
+    def _execute_and_log(*args, **kwargs):
+        logging.getLogger("snowflake.cli._plugins.sql").info("sql run marker")
+        return (mock_cursor([(1,)], ["n"]) for _ in range(1))
+
+    mock_execute.side_effect = _execute_and_log
+
+    log_file = tmp_path / "run_logs" / "job.log"
+    result = runner.invoke_with_config_file(
+        str(cfg),
+        ["sql", "-q", "select 1 as n", "-o", f"log_file={log_file}"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "| 1 |" in result.output
+    assert log_file.is_file()
+    assert "sql run marker" in log_file.read_text(encoding="utf-8")
+    assert not default_logs.exists()
+    assert cfg.read_text(encoding="utf-8") == original_cfg
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_log_file_only_affects_that_invocation(
+    mock_execute, mock_connect, runner, mock_cursor, tmp_path
+):
+    cfg = tmp_path / "config.toml"
+    default_logs = tmp_path / "default_logs"
+    cfg.write_text(
+        f'[cli.logs]\nsave_logs = false\npath = "{default_logs.as_posix()}"\nlevel = "info"\n',
+        encoding="utf-8",
+    )
+    cfg.chmod(0o600)
+
+    def _execute_and_log(query, *args, **kwargs):
+        logging.getLogger("snowflake.cli._plugins.sql").info("executed: %s", query)
+        return (mock_cursor([(1,)], ["n"]) for _ in range(1))
+
+    mock_execute.side_effect = _execute_and_log
+
+    log_file = tmp_path / "once.log"
+    first = runner.invoke_with_config_file(
+        str(cfg),
+        ["sql", "-q", "select 1", "-o", f"log_file={log_file}"],
+    )
+    assert first.exit_code == 0, first.output
+    assert "executed: select 1" in log_file.read_text(encoding="utf-8")
+
+    second = runner.invoke_with_config_file(
+        str(cfg),
+        ["sql", "-q", "select 2"],
+    )
+    assert second.exit_code == 0, second.output
+    assert "executed: select 2" not in log_file.read_text(encoding="utf-8")
+    assert not default_logs.exists()
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_log_file_with_filename_and_debug(
+    mock_execute, mock_connect, runner, mock_cursor, tmp_path
+):
+    def _execute_and_log(*args, **kwargs):
+        logging.getLogger("snowflake.cli._plugins.sql").debug("debug marker")
+        return (mock_cursor([(1,)], ["n"]) for _ in range(1))
+
+    mock_execute.side_effect = _execute_and_log
+    sql_file = tmp_path / "query.sql"
+    sql_file.write_text("select 1 as n;", encoding="utf-8")
+    log_file = tmp_path / "debug.log"
+
+    result = runner.invoke(
+        ["sql", "-f", str(sql_file), "--debug", "-o", f"log_file={log_file}"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "debug marker" in log_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("option_arg", ['LOG_FILE="{path}"', "Log_File='{path}'"])
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_log_file_normalizes_key_and_quotes(
+    mock_execute, mock_connect, runner, mock_cursor, tmp_path, option_arg
+):
+    def _execute_and_log(*args, **kwargs):
+        logging.getLogger("snowflake.cli._plugins.sql").info("quoted marker")
+        return (mock_cursor([(1,)], ["n"]) for _ in range(1))
+
+    mock_execute.side_effect = _execute_and_log
+    log_file = tmp_path / "my run.log"
+
+    result = runner.invoke(
+        ["sql", "-q", "select 1 as n", "-o", option_arg.format(path=log_file)]
+    )
+    assert result.exit_code == 0, result.output
+    assert "quoted marker" in log_file.read_text(encoding="utf-8")
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_log_file_off_is_literal_filename(
+    mock_execute, mock_connect, runner, mock_cursor, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    def _execute_and_log(*args, **kwargs):
+        logging.getLogger("snowflake.cli._plugins.sql").info("literal off marker")
+        return (mock_cursor([(1,)], ["n"]) for _ in range(1))
+
+    mock_execute.side_effect = _execute_and_log
+
+    result = runner.invoke(["sql", "-q", "select 1 as n", "-o", "log_file=off"])
+    assert result.exit_code == 0, result.output
+    assert "literal off marker" in (tmp_path / "off").read_text(encoding="utf-8")
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_log_file_empty_keeps_configured_location(
+    mock_execute, mock_connect, runner, mock_cursor, tmp_path
+):
+    mock_execute.return_value = (mock_cursor([(1,)], ["n"]) for _ in range(1))
+    unused = tmp_path / "unused.log"
+
+    result = runner.invoke(
+        [
+            "sql",
+            "-q",
+            "select 1 as n",
+            "-o",
+            f"log_file={unused}",
+            "-o",
+            "log_file=",
+        ]
+    )
+    assert result.exit_code == 0, result.output
+    assert not unused.exists()
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_log_file_last_wins(
+    mock_execute, mock_connect, runner, mock_cursor, tmp_path
+):
+    def _execute_and_log(*args, **kwargs):
+        logging.getLogger("snowflake.cli._plugins.sql").info("last wins marker")
+        return (mock_cursor([(1,)], ["n"]) for _ in range(1))
+
+    mock_execute.side_effect = _execute_and_log
+    first = tmp_path / "first.log"
+    second = tmp_path / "second.log"
+
+    result = runner.invoke(
+        [
+            "sql",
+            "-q",
+            "select 1 as n",
+            "-o",
+            f"log_file={first}",
+            "-o",
+            f"log_file={second}",
+        ]
+    )
+    assert result.exit_code == 0, result.output
+    assert not first.exists()
+    assert "last wins marker" in second.read_text(encoding="utf-8")
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_log_file_not_created_when_another_option_is_invalid(
+    mock_execute, mock_connect, runner, tmp_path
+):
+    log_file = tmp_path / "should-not-exist.log"
+    result = runner.invoke(
+        [
+            "sql",
+            "-q",
+            "select 1 as n",
+            "-o",
+            f"log_file={log_file}",
+            "-o",
+            "wrap=maybe",
+        ]
+    )
+    assert result.exit_code != 0
+    assert not log_file.exists()
+    mock_execute.assert_not_called()
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_log_file_directory_fails_before_sql_or_spool(
+    mock_execute, mock_connect, runner, tmp_path
+):
+    spool = tmp_path / "spool.txt"
+    result = runner.invoke(
+        [
+            "sql",
+            "-q",
+            "select 1 as n",
+            "-o",
+            f"output_file={spool}",
+            "-o",
+            f"log_file={tmp_path}",
+        ]
+    )
+    assert result.exit_code != 0
+    unwrapped = " ".join(line.strip("| ") for line in result.output.splitlines())
+    assert "Cannot write log file" in unwrapped
+    assert "path is a directory" in unwrapped
+    assert not spool.exists()
+    mock_execute.assert_not_called()
+
+
+@mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")
+def test_sql_option_log_file_with_output_file_and_json_format(
+    mock_execute, mock_connect, runner, mock_cursor, tmp_path
+):
+    def _execute_and_log(*args, **kwargs):
+        logging.getLogger("snowflake.cli._plugins.sql").info("json+spool marker")
+        return (mock_cursor([(1,)], ["n"]) for _ in range(1))
+
+    mock_execute.side_effect = _execute_and_log
+    log_file = tmp_path / "run.log"
+    spool = tmp_path / "out.json"
+    manager = get_cli_context_manager()
+    try:
+        result = runner.invoke(
+            [
+                "sql",
+                "-q",
+                "select 1 as n",
+                "-o",
+                f"log_file={log_file}",
+                "-o",
+                f"output_file={spool}",
+                "-o",
+                "output_format=json",
+            ]
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == [{"n": 1}]
+        assert json.loads(spool.read_text(encoding="utf-8")) == [{"n": 1}]
+        assert "json+spool marker" in log_file.read_text(encoding="utf-8")
+    finally:
+        manager.close_spool()
 
 
 @mock.patch("snowflake.cli._plugins.sql.manager.SqlExecutionMixin._execute_string")

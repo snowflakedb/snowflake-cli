@@ -25,6 +25,7 @@ from typing import List, Optional
 import typer
 from click import UsageError, get_current_context
 from click.core import ParameterSource  # type: ignore
+from snowflake.cli._app.loggers import create_loggers
 from snowflake.cli._app.printing import print_result
 from snowflake.cli._plugins.sql.client_query_span import sql_client_query_span
 from snowflake.cli._plugins.sql.manager import SqlManager
@@ -122,6 +123,7 @@ def _warn_unknown_prompt_tokens(template: str | None) -> None:
 
 
 _OUTPUT_FILE_OPTION = "output_file"
+_LOG_FILE_OPTION = "log_file"
 _QUIET_OPTION = "quiet"
 _OUTPUT_FORMAT_OPTION = "output_format"
 _TIMING_OPTION = "timing"
@@ -135,8 +137,8 @@ _STARTUP_BOOL_OPTIONS = (
     _WRAP_OPTION,
 )
 _SUPPORTED_OPTIONS = (
-    "Only output_file, quiet, output_format, timing, timing_in_output_file "
-    "and wrap are supported."
+    "Only output_file, log_file, quiet, output_format, timing, "
+    "timing_in_output_file and wrap are supported."
 )
 
 
@@ -146,10 +148,10 @@ def _strip_matching_quotes(value: str) -> str:
     return value
 
 
-def _normalize_output_file_value(value: str) -> str:
+def _normalize_path_option_value(value: str) -> str:
     """Strip whitespace and one pair of matching quotes.
 
-    ``off`` is a literal filename. A blank result means spooling is off.
+    ``off`` is a literal filename. A blank result leaves the option unset.
     """
     return _strip_matching_quotes(value.strip())
 
@@ -189,6 +191,7 @@ def _resolve_wrap_default() -> bool:
 @dataclass(frozen=True)
 class _StartupOptions:
     output_file: str | None = None
+    log_file: str | None = None
     quiet: bool | None = None
     output_format: OutputFormat | None = None
     timing: bool | None = None
@@ -200,17 +203,22 @@ def _resolve_startup_options(raw_options: List[str] | None) -> _StartupOptions:
     """Validate every ``-o`` entry before any of them is applied.
 
     The last value of each option wins. An empty ``output_file`` does not open
-    a spool. There is no config key or environment variable for output_file.
+    a spool, and an empty ``log_file`` keeps the configured ``[cli.logs]`` path.
+    There is no config key or environment variable for output_file or log_file.
     """
     output_file: str | None = None
+    log_file: str | None = None
     output_format: OutputFormat | None = None
     bools: dict[str, bool] = {}
     for raw in raw_options or []:
         key, value = _parse_snowsql_option(raw)
         option = key.lower()
         if option == _OUTPUT_FILE_OPTION:
-            normalized = _normalize_output_file_value(value)
+            normalized = _normalize_path_option_value(value)
             output_file = normalized if normalized.strip() else None
+        elif option == _LOG_FILE_OPTION:
+            normalized = _normalize_path_option_value(value)
+            log_file = normalized if normalized.strip() else None
         elif option in _STARTUP_BOOL_OPTIONS:
             try:
                 bools[option] = parse_bool_value(option, value)
@@ -225,6 +233,7 @@ def _resolve_startup_options(raw_options: List[str] | None) -> _StartupOptions:
             raise CliArgumentError(f"Unknown option '{key}'. {_SUPPORTED_OPTIONS}")
     return _StartupOptions(
         output_file=output_file,
+        log_file=log_file,
         quiet=bools.get(_QUIET_OPTION),
         output_format=output_format,
         timing=bools.get(_TIMING_OPTION),
@@ -278,12 +287,18 @@ def _apply_startup_options(raw_options: List[str] | None, is_repl: bool) -> None
     if not is_repl:
         _warn_timing_outside_repl(resolved)
     manager = get_cli_context_manager()
+    if resolved.output_format is not None:
+        manager.output_format = resolved.output_format
+    if resolved.log_file is not None:
+        create_loggers(
+            manager.verbose,
+            manager.enable_tracebacks,
+            log_file=resolved.log_file,
+        )
     if resolved.output_file:
         manager.open_spool(resolved.output_file)
     if resolved.quiet is not None:
         manager.quiet = resolved.quiet
-    if resolved.output_format is not None:
-        manager.output_format = resolved.output_format
     if resolved.timing is not None:
         manager.timing = resolved.timing
     if resolved.timing_in_output_file is not None:
@@ -389,6 +404,16 @@ def _apply_startup_options(raw_options: List[str] | None, is_repl: bool) -> None
                 " (results are still printed). ",
                 code("!spool off"),
                 " stops writing. ",
+                code("-o log_file=<path>"),
+                " appends CLI logs for this run to the file ",
+                code("<path>"),
+                " without log rotation, overriding ",
+                code("[cli.logs]"),
+                " in ",
+                code("config.toml"),
+                " without modifying it (enabling file logging even when ",
+                code("save_logs = false"),
+                "; passing a directory fails with an error). ",
                 code("-o quiet=true"),
                 " hides query results on the terminal from the start of a run. ",
                 code("-o output_format=<format>"),
@@ -540,11 +565,17 @@ def execute_sql(
         metavar="KEY=VALUE",
         help=(
             "Sets a SnowSQL-style option for this run. Supported options are "
-            "output_file, quiet, output_format, timing, timing_in_output_file and wrap. "
+            "output_file, log_file, quiet, output_format, timing, timing_in_output_file "
+            "and wrap. "
             "-o output_file=\\<path\\> appends query "
             "results to the file and still prints them, like !spool \\<path\\>. "
             "An empty output_file turns spooling off, and output_file=off "
             "writes to a file named off. "
+            "-o log_file=\\<path\\> appends CLI logs for this run to \\<path\\> "
+            "without log rotation, overriding cli.logs in config.toml without "
+            "modifying it and enabling file logging even if save_logs is false. "
+            "\\<path\\> must be a file path (passing a directory fails with an "
+            "error). An empty log_file keeps the configured log location. "
             "-o quiet=true hides query results on the terminal, like "
             "!set quiet=true; an open spool file still receives them. "
             "-o output_format=\\<format\\> sets the starting output format, like "

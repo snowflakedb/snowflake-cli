@@ -303,3 +303,199 @@ def test_initial_loggers_write_logs_file_as_utf8(
         assert line in logs
     assert not get_logs_file(logs_path).read_bytes().startswith(codecs.BOM_UTF8)
     assert LOGGING_ERROR not in capsys.readouterr().err
+
+
+def test_log_file_override_writes_to_specified_path_and_creates_parents(
+    snowflake_home, tmp_path
+):
+    config_path = snowflake_home / "config.toml"
+    default_logs_dir = snowflake_home / "logs"
+    config_data = dict(
+        connections={},
+        cli=dict(logs=dict(save_logs=True, path=str(default_logs_dir), level="info")),
+    )
+    tomlkit.dump(config_data, config_path.open("w"))
+    config_path.chmod(0o700)
+    original_config = config_path.read_text(encoding="utf-8")
+
+    clean_logging_handlers()
+    shutil.rmtree(default_logs_dir, ignore_errors=True)
+    config_init(config_path)
+    loggers.create_loggers(verbose=False, debug=False)
+
+    custom_log = tmp_path / "nested" / "dir" / "run.log"
+    loggers.create_loggers(verbose=False, debug=False, log_file=custom_log)
+
+    logging.getLogger("snowflake.cli").info("custom log marker")
+    _flush_logs()
+
+    assert custom_log.is_file()
+    contents = custom_log.read_text(encoding="utf-8")
+    assert "custom log marker" in contents
+    assert config_path.read_text(encoding="utf-8") == original_config
+
+    file_handlers = [h for h in _list_handlers() if isinstance(h, logging.FileHandler)]
+    assert len(file_handlers) == 1
+    assert type(file_handlers[0]) is logging.FileHandler
+
+    default_log_file = default_logs_dir / "snowflake-cli.log"
+    if default_log_file.exists():
+        assert "custom log marker" not in default_log_file.read_text(encoding="utf-8")
+
+
+def test_log_file_override_enables_logging_when_save_logs_is_false(
+    snowflake_home, tmp_path
+):
+    config_path = snowflake_home / "config.toml"
+    default_logs_dir = snowflake_home / "logs"
+    config_data = dict(
+        connections={},
+        cli=dict(logs=dict(save_logs=False, path=str(default_logs_dir), level="info")),
+    )
+    tomlkit.dump(config_data, config_path.open("w"))
+    config_path.chmod(0o700)
+    original_config = config_path.read_text(encoding="utf-8")
+
+    clean_logging_handlers()
+    shutil.rmtree(default_logs_dir, ignore_errors=True)
+    config_init(config_path)
+
+    custom_log = tmp_path / "per-run.log"
+    loggers.create_loggers(verbose=False, debug=False, log_file=custom_log)
+
+    print_log_messages()
+
+    assert not default_logs_dir.exists()
+    assert_log_level(custom_log.read_text(encoding="utf-8"), expected_level="info")
+    assert config_path.read_text(encoding="utf-8") == original_config
+
+
+def test_log_file_override_respects_config_level_and_debug_flag(
+    snowflake_home, tmp_path
+):
+    config_path = snowflake_home / "config.toml"
+    config_data = dict(
+        connections={},
+        cli=dict(logs=dict(save_logs=False, level="warning")),
+    )
+    tomlkit.dump(config_data, config_path.open("w"))
+    config_path.chmod(0o700)
+
+    clean_logging_handlers()
+    config_init(config_path)
+
+    warning_log = tmp_path / "warning.log"
+    loggers.create_loggers(verbose=False, debug=False, log_file=warning_log)
+    print_log_messages()
+    assert_log_level(warning_log.read_text(encoding="utf-8"), expected_level="warning")
+
+    debug_log = tmp_path / "debug.log"
+    loggers.create_loggers(verbose=False, debug=True, log_file=debug_log)
+    print_log_messages()
+    logging.getLogger("snowflake.connector").debug("connector debug line")
+    _flush_logs()
+    debug_contents = debug_log.read_text(encoding="utf-8")
+    assert_log_level(debug_contents, expected_level="debug")
+    assert "connector debug line" in debug_contents
+
+
+def test_log_file_override_appends_to_existing_file(snowflake_home, tmp_path):
+    custom_log = tmp_path / "existing.log"
+    custom_log.write_text("prior line\n", encoding="utf-8")
+
+    loggers.create_loggers(verbose=False, debug=False, log_file=custom_log)
+    logging.getLogger("snowflake.cli").info("appended line")
+    _flush_logs()
+
+    contents = custom_log.read_text(encoding="utf-8")
+    assert contents.startswith("prior line\n")
+    assert "appended line" in contents
+
+
+@pytest.mark.skipif(
+    IS_WINDOWS, reason="Permissions for new files aren't strict in Windows"
+)
+def test_log_file_override_creates_strict_permissions(snowflake_home, tmp_path):
+    custom_log = tmp_path / "strict.log"
+    loggers.create_loggers(verbose=False, debug=False, log_file=custom_log)
+    print_log_messages()
+    assert_file_permissions_are_strict(custom_log)
+
+
+def test_log_file_override_utf8_and_surrogates(ansi_code_page, capsys, tmp_path):
+    # Detach pytest's root LogCaptureHandler before emitting a lone surrogate:
+    # pytest-xdist serializes captured logs as UTF-8 over execnet and crashes
+    # with DumpError if a surrogate reaches the TestReport.
+    clean_logging_handlers()
+    custom_log = tmp_path / "utf8.log"
+    loggers.create_loggers(verbose=False, debug=False, log_file=custom_log)
+    log_build_lines(*BUILD_LOG_LINES, "before \ud800 after")
+
+    raw = custom_log.read_bytes()
+    assert not raw.startswith(codecs.BOM_UTF8)
+    text = custom_log.read_text(encoding="utf-8")
+    for line in BUILD_LOG_LINES:
+        assert line in text
+    assert "before \\ud800 after" in text
+    assert LOGGING_ERROR not in capsys.readouterr().err
+
+
+def test_log_file_override_rejects_directory(tmp_path):
+    from snowflake.cli.api.exceptions import CliError
+
+    with pytest.raises(CliError, match="Cannot write log file.*path is a directory"):
+        loggers.create_loggers(verbose=False, debug=False, log_file=tmp_path)
+
+
+def test_log_file_override_rejects_trailing_slash(tmp_path):
+    from snowflake.cli.api.exceptions import CliError
+
+    trailing = f"{tmp_path / 'newdir'}/"
+    with pytest.raises(CliError, match="Cannot write log file.*path is a directory"):
+        loggers.create_loggers(verbose=False, debug=False, log_file=trailing)
+    assert not (tmp_path / "newdir").exists()
+
+
+def test_log_file_override_rejects_unwritable_parent(tmp_path):
+    from snowflake.cli.api.exceptions import CliError
+
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("x", encoding="utf-8")
+    with pytest.raises(CliError, match="Cannot write log file"):
+        loggers.create_loggers(
+            verbose=False, debug=False, log_file=blocking_file / "run.log"
+        )
+
+
+@pytest.mark.skipif(
+    IS_WINDOWS or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="chmod 0o400 is not enforced on Windows or for root",
+)
+def test_log_file_override_rejects_readonly_existing_file(tmp_path):
+    from snowflake.cli.api.exceptions import CliError
+
+    readonly = tmp_path / "readonly.log"
+    readonly.write_text("locked\n", encoding="utf-8")
+    readonly.chmod(0o400)
+    try:
+        with pytest.raises(CliError, match="Cannot write log file"):
+            loggers.create_loggers(verbose=False, debug=False, log_file=readonly)
+    finally:
+        readonly.chmod(0o600)
+
+
+def test_log_file_override_preserves_deferred_console_buffer(tmp_path):
+    from snowflake.cli.api.cli_global_context import get_cli_context_manager
+    from snowflake.cli.api.output.formats import OutputFormat
+
+    get_cli_context_manager().output_format = OutputFormat.JSON
+    loggers.create_loggers(verbose=False, debug=True)
+    logging.getLogger("snowflake.cli").debug("buffered before override")
+
+    custom_log = tmp_path / "json.log"
+    loggers.create_loggers(verbose=False, debug=True, log_file=custom_log)
+
+    deferred = list(loggers._deferred_console_handlers())  # noqa: SLF001
+    assert len(deferred) == 1
+    assert any(r.getMessage() == "buffered before override" for r in deferred[0].buffer)
+    loggers.discard_deferred_console_logs()

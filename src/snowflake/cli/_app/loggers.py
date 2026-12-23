@@ -16,17 +16,24 @@ from __future__ import annotations
 
 import logging
 import logging.config
+import os
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List
 
 import typer
-from snowflake.cli.api.exceptions import InvalidLogsConfigurationError
+from snowflake.cli.api.exceptions import CliError, InvalidLogsConfigurationError
+from snowflake.cli.api.sanitizers import sanitize_for_terminal
 from snowflake.cli.api.secure_path import SecurePath
 from snowflake.connector.errors import ConfigSourceError
 
 _DEFAULT_LOG_FILENAME = "snowflake-cli.log"
+
+
+def _log_file_error(path: Path, detail: str) -> CliError:
+    safe_path = sanitize_for_terminal(str(path)) or ""
+    return CliError(f"Cannot write log file '{safe_path}': {detail}")
 
 
 @dataclass
@@ -106,22 +113,52 @@ def _remove_underscore_prefixes_from_keys(d: Dict[str, Any]) -> None:
 
 
 class FileLogsConfig:
-    def __init__(self, debug: bool) -> None:
+    def __init__(self, debug: bool, log_file: str | Path | None = None) -> None:
         from snowflake.cli.api.config import (
             get_logs_config,
         )
 
         config = get_logs_config()
 
-        self.path: SecurePath = SecurePath(config["path"])
-        self.save_logs: bool = config["save_logs"]
         self.level: int = logging.getLevelName(config["level"].upper())
         if debug:
             self.level = logging.DEBUG
 
         self._check_log_level(config)
-        if self.save_logs:
-            self._create_logs_directory_if_not_exists()
+
+        self._log_file_override: SecurePath | None = None
+        if log_file is not None:
+            raw_path = str(log_file)
+            if raw_path.endswith("/") or (os.sep != "/" and raw_path.endswith(os.sep)):
+                raise _log_file_error(
+                    Path(raw_path), "path is a directory. Provide a file path."
+                )
+            target = SecurePath(log_file)
+            self._prepare_log_file_override(target)
+            self._log_file_override = target
+            self.path = target.parent
+            self.save_logs = True
+        else:
+            self.path = SecurePath(config["path"])
+            self.save_logs = config["save_logs"]
+            if self.save_logs:
+                self._create_logs_directory_if_not_exists()
+
+    @staticmethod
+    def _prepare_log_file_override(target: SecurePath) -> None:
+        if target.is_dir():
+            raise _log_file_error(
+                target.path, "path is a directory. Provide a file path."
+            )
+        parent = target.parent
+        try:
+            if not parent.exists():
+                parent.mkdir(parents=True)
+            if not target.exists():
+                target.touch()
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            raise _log_file_error(target.path, detail) from exc
 
     def _create_logs_directory_if_not_exists(self):
         if not self.path.exists():
@@ -142,8 +179,15 @@ class FileLogsConfig:
             )
 
     @property
+    def use_rotating_handler(self) -> bool:
+        return self._log_file_override is None
+
+    @property
     def filename(self):
         from snowflake.cli.api.utils.path_utils import path_resolver
+
+        if self._log_file_override is not None:
+            return Path(path_resolver(str(self._log_file_override.path)))
 
         # Ensure Windows short paths are resolved to prevent cleanup issues
         resolved_path = path_resolver(str(self.path.path))
@@ -235,11 +279,38 @@ def discard_deferred_console_logs() -> None:
         handler.discard()
 
 
-def create_loggers(verbose: bool, debug: bool):
+def _active_file_handlers() -> List[logging.FileHandler]:
+    handlers: List[logging.FileHandler] = []
+    seen: set[int] = set()
+    for logger_name in ("snowflake.cli", "snowflake"):
+        for handler in logging.getLogger(logger_name).handlers:
+            if isinstance(handler, logging.FileHandler) and id(handler) not in seen:
+                seen.add(id(handler))
+                handlers.append(handler)
+    return handlers
+
+
+def _close_detached_handlers(previous: List[logging.FileHandler]) -> None:
+    current_ids = {id(h) for h in _active_file_handlers()}
+    for handler in previous:
+        if id(handler) not in current_ids:
+            handler.close()
+
+
+def _drain_deferred_console_records() -> List[logging.LogRecord]:
+    records: List[logging.LogRecord] = []
+    for handler in _deferred_console_handlers():
+        records.extend(handler.buffer)
+        handler.discard()
+    return records
+
+
+def create_loggers(verbose: bool, debug: bool, *, log_file: str | Path | None = None):
     """Creates a logger depending on the SnowCLI parameters and config file.
     verbose == True - print info and higher logs in default format
     debug == True - print debug and higher logs in debug format
     none of above - print only error logs in default format
+    log_file - optional per-invocation log file path overriding [cli.logs]
     """
     config = DefaultLoggingConfig()
 
@@ -266,12 +337,23 @@ def create_loggers(verbose: bool, debug: bool):
 
     global_log_level = config.handlers["console"]["level"]
 
-    file_logs_config = FileLogsConfig(debug=debug)
+    file_logs_config = FileLogsConfig(debug=debug, log_file=log_file)
     if file_logs_config.save_logs:
-        config.handlers["file"].update(
-            level=file_logs_config.level,
-            filename=file_logs_config.filename,
-        )
+        if file_logs_config.use_rotating_handler:
+            config.handlers["file"].update(
+                level=file_logs_config.level,
+                filename=file_logs_config.filename,
+            )
+        else:
+            config.handlers["file"] = {
+                "class": "logging.FileHandler",
+                "filename": file_logs_config.filename,
+                "mode": "a",
+                "encoding": "utf-8",
+                "errors": "backslashreplace",
+                "formatter": "detailed_formatter",
+                "level": file_logs_config.level,
+            }
         if file_logs_config.level < global_log_level:
             global_log_level = file_logs_config.level
     else:
@@ -284,7 +366,23 @@ def create_loggers(verbose: bool, debug: bool):
     config.loggers["snowflake.cli"].level = global_log_level
     config.loggers["snowflake"].level = global_log_level
 
-    _configurate_logging(config)
+    old_file_handlers = _active_file_handlers()
+    pending_records = _drain_deferred_console_records()
+    try:
+        _configurate_logging(config)
+    except (OSError, ValueError) as exc:
+        if log_file is None:
+            raise
+        cause = exc.__cause__ if isinstance(exc.__cause__, OSError) else exc
+        if isinstance(cause, OSError):
+            detail = cause.strerror or str(cause)
+            raise _log_file_error(file_logs_config.filename, detail) from exc
+        raise
+    _close_detached_handlers(old_file_handlers)
+    if pending_records:
+        for handler in _deferred_console_handlers():
+            handler.buffer.extend(pending_records)
+            break
 
 
 def _configurate_logging(config: DefaultLoggingConfig | InitialLoggingConfig) -> None:
