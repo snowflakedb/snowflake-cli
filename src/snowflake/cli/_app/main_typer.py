@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -65,6 +66,21 @@ def _config_file_argv(*call_args) -> list[str]:
                 argv.append(str(arg))
         return argv
     return sys.argv[1:]
+
+
+def _is_stage_copy(argv: list[str]) -> bool:
+    tokens = iter(argv)
+    for token in tokens:
+        if token in {
+            "--config-file",
+            "--pycharm-debug-library-path",
+            "--pycharm-debug-server-host",
+            "--pycharm-debug-server-port",
+        }:
+            next(tokens, None)
+        elif not token.startswith("-"):
+            return token == "stage" and next(tokens, None) == "copy"
+    return False
 
 
 def _maybe_init_config_from_args(*call_args) -> None:
@@ -149,6 +165,18 @@ class SnowCliMainTyper(typer.Typer):
             # No explicit args means Click will read sys.argv, so the hook must too.
             _maybe_auto_upgrade(_config_file_argv(*args))
             start_background_refresh()
+            if (
+                sys.platform == "win32"
+                and not args
+                and kwargs.get("args") is None
+                and kwargs.get("windows_expand_args", True)
+                and _is_stage_copy(sys.argv[1:])
+            ):
+                # Stage copy resolves its own glob. Keep Click's user and environment
+                # expansion but pass explicit args so it cannot split the source.
+                kwargs["args"] = [
+                    os.path.expandvars(os.path.expanduser(arg)) for arg in sys.argv[1:]
+                ]
             return super(SnowCliMainTyper, self).__call__(*args, **kwargs)
 
         return _run_cli_invocation(self, run)
