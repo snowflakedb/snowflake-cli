@@ -19,6 +19,8 @@ from unittest import mock
 
 import pytest
 from snowflake.cli._plugins.stage.manager import StageManager
+from snowflake.cli.api.exceptions import CliError
+from snowflake.cli.api.secure_path import SecurePath
 from snowflake.cli.api.secure_utils import windows_get_not_whitelisted_users_with_access
 from snowflake.cli.api.stage_path import StagePath
 
@@ -147,3 +149,87 @@ def test_get_restricts_file_moved_from_wide_temp(mock_execute, tmp_path):
     StageManager().get("@mystage/staged.sql", dest)
 
     assert_file_permissions_are_strict(dest / "staged.sql")
+
+
+def _list_with_vanished_entry(directory: Path, vanished: Path, on_calls: set[int]):
+    """Make ``directory.iterdir()`` also list ``vanished``, which is not on disk.
+
+    A concurrent GET into the same directory renames ``<file>.part`` to
+    ``<file>`` between the listing and the ``stat()`` of the entry.
+    """
+    real_iterdir = Path.iterdir
+    calls = 0
+
+    def iterdir(self):
+        nonlocal calls
+        entries = list(real_iterdir(self))
+        if self == directory:
+            calls += 1
+            if calls in on_calls:
+                entries.append(vanished)
+        return iter(entries)
+
+    return mock.patch.object(Path, "iterdir", iterdir)
+
+
+@pytest.mark.parametrize("scan", [1, 2], ids=["before_get", "after_get"])
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+def test_get_skips_entry_that_vanishes_during_scan(mock_execute, tmp_path, scan):
+    dest = tmp_path / "downloads"
+    dest.mkdir()
+
+    def write_download(*args, **kwargs):
+        _write_wide_file(dest / "staged.sql", "SELECT 1")
+        return mock.Mock()
+
+    mock_execute.side_effect = write_download
+    with _list_with_vanished_entry(dest, dest / "other.sql.part", {scan}):
+        StageManager().get("@mystage/staged.sql", dest)
+
+    assert_file_permissions_are_strict(dest / "staged.sql")
+
+
+@pytest.mark.parametrize("error", [None, CliError("icacls failed")])
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+def test_get_skips_entry_that_vanishes_before_restrict(mock_execute, tmp_path, error):
+    dest = tmp_path / "downloads"
+    dest.mkdir()
+    part = dest / "other.sql.part"
+
+    def write_download(*args, **kwargs):
+        _write_wide_file(dest / "staged.sql", "SELECT 1")
+        _write_wide_file(part, "partial")
+        return mock.Mock()
+
+    real_restrict = SecurePath.restrict_permissions
+
+    def restrict(self):
+        if self.path == part:
+            part.rename(dest / "other.sql")
+            # icacls reports the missing path as a CliError on Windows.
+            if error is not None:
+                raise error
+        real_restrict(self)
+
+    mock_execute.side_effect = write_download
+    with mock.patch.object(SecurePath, "restrict_permissions", restrict):
+        StageManager().get("@mystage/staged.sql", dest)
+
+    assert_file_permissions_are_strict(dest / "staged.sql")
+
+
+@mock.patch(f"{STAGE_MANAGER}.execute_query")
+def test_get_reports_restrict_failure_on_existing_file(mock_execute, tmp_path):
+    dest = tmp_path / "downloads"
+    dest.mkdir()
+
+    def write_download(*args, **kwargs):
+        _write_wide_file(dest / "staged.sql", "SELECT 1")
+        return mock.Mock()
+
+    mock_execute.side_effect = write_download
+    with mock.patch.object(
+        SecurePath, "restrict_permissions", side_effect=CliError("icacls failed")
+    ):
+        with pytest.raises(CliError, match="icacls failed"):
+            StageManager().get("@mystage/staged.sql", dest)
