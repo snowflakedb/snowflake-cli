@@ -30,6 +30,7 @@
 * Upgraded PyYAML from 6.0.3 to 6.0.4.
 * Upgraded pydantic from 2.12.5 to 2.14.4.
 * Shell completion for `--connection` suggests only the connection names that start with the text typed so far.
+* `snow dbt deploy` uploads a project-root `.dbtignore` file so the server-side dbt parse can apply it, including `!` negation. Other files and folders whose names start with a dot are still not uploaded. Pass `--exclude .dbtignore` to leave the file out of the upload.
 
 
 # v3.36.0
