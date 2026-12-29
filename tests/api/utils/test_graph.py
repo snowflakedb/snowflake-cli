@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 from snowflake.cli.api.utils.graph import Graph, Node
 
@@ -129,3 +131,16 @@ def test_graph_dfs_with_cycle(nodes: list[Node]):
     graph.dfs(on_cycle_action=cycle_detected_action)
 
     assert cycles_detected["count"] == 1
+
+
+def test_graph_dfs_deep_chain():
+    graph = Graph()
+    depth = sys.getrecursionlimit() + 10
+    for i in range(depth):
+        graph.add(Node(key=str(i), data=i))
+        if i:
+            graph.add_directed_edge(str(i - 1), str(i))
+
+    visits = []
+    graph.dfs(visit_action=lambda node: visits.append(node.data))
+    assert visits == list(reversed(range(depth)))
