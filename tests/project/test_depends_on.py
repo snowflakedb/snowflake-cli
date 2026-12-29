@@ -88,6 +88,19 @@ def test_dependencies_must_exist_in_project_file(
     )
 
 
+def test_direct_dependency_also_reached_transitively(basic_workspace):
+    with mock_config_key("enable_native_app_children", True):
+        entity, action_ctx = basic_workspace
+        entity.model.meta.depends_on.append("test_function")
+        result = entity.dependent_entities(action_ctx)
+
+    assert [dep.entity_id for dep in result] == [
+        "test_function2",
+        "test_function",
+        "test_procedure",
+    ]
+
+
 def test_dependencies_basic(basic_workspace):
     with mock_config_key("enable_native_app_children", True):
         entity, action_ctx = basic_workspace

@@ -62,11 +62,13 @@ class DependencyResolver:
         graph = Graph()
         depends_on = self.entity_model.meta.depends_on if self.entity_model.meta else []  # type: ignore
         self_dependency = Dependency(entity_id=self.entity_model.entity_id, call_arguments={})  # type: ignore
-        resolved_nodes = set()
 
         graph.add(Node(key=self_dependency.entity_id, data=self_dependency))
 
         def _resolve_dependencies(parent_id: str, dependency_id: str) -> None:
+            if graph.contains_node(dependency_id):
+                graph.add_directed_edge(parent_id, dependency_id)
+                return
 
             (
                 child_dependencies,
@@ -75,24 +77,15 @@ class DependencyResolver:
                 dependency_id=dependency_id, action_ctx=action_ctx
             )
 
-            if not graph.contains_node(dependency_id):
-                dependency_node = Node(
-                    key=dependency_id,
-                    data=Dependency(
-                        entity_id=dependency_id, call_arguments=call_arguments
-                    ),
-                )
-                graph.add(dependency_node)
-
+            dependency_node = Node(
+                key=dependency_id,
+                data=Dependency(entity_id=dependency_id, call_arguments=call_arguments),
+            )
+            graph.add(dependency_node)
             graph.add_directed_edge(parent_id, dependency_id)
 
-            resolved_nodes.add(dependency_node.key)
-
             for child_dependency in child_dependencies:
-                if child_dependency not in resolved_nodes:
-                    _resolve_dependencies(dependency_node.key, child_dependency)
-                else:
-                    graph.add_directed_edge(dependency_node.key, child_dependency)
+                _resolve_dependencies(dependency_id, child_dependency)
 
         for dependency in depends_on:
             _resolve_dependencies(self_dependency.entity_id, dependency)
