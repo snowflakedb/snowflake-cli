@@ -24,6 +24,7 @@ import pytest
 import yaml
 from snowflake.cli._plugins.dbt.constants import (
     DBT_PROJECTS_PROFILES_FILENAME,
+    DBTIGNORE_FILENAME,
     ENV_FILENAME,
     PROFILES_FILENAME,
 )
@@ -41,6 +42,18 @@ from snowflake.cli.api.secure_path import SecurePath
 from tests_common import IS_WINDOWS
 
 STAGE = "@MockDatabase.MockSchema.DBT_PROJECT_TEST_PIPELINE_1757333281_STAGE"
+
+
+class _UploadCapture(dict):
+    """Files PUT during deploy, plus names PUT as a single file (not a dir glob)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.file_puts: list[str] = []
+
+    def clear(self) -> None:  # noqa: A003
+        super().clear()
+        self.file_puts.clear()
 
 
 def _write(root: Path, rel: str, content: str = "x") -> None:
@@ -79,13 +92,24 @@ def uploads():
     (copy_to_tmp_dir, exclusions, profiles/env.yml handling, the per-directory
     walk in put_recursive) is the real deploy code.
     """
-    captured: dict = {}
+    captured: _UploadCapture = _UploadCapture()
     lock = threading.Lock()
 
     def fake_put(self, local_path, stage_path, **kwargs):
+        path = Path(local_path)
         rel = str(stage_path)[len(STAGE) :].lstrip("/")
         rows = []
-        for entry in sorted(Path(local_path).iterdir()):
+        # put_recursive PUTs a directory of visible files; .dbtignore is PUT
+        # as a single file because a directory glob skips names that start
+        # with a dot.
+        if path.is_file():
+            captured.file_puts.append(path.name)
+            entries = [path]
+        else:
+            entries = sorted(path.iterdir())
+        for entry in entries:
+            if not entry.is_file():
+                continue
             name = f"{rel}/{entry.name}" if rel else entry.name
             with lock:
                 captured[name] = entry.read_text()
@@ -162,6 +186,71 @@ class TestDeployUploadsWithoutExclusions:
     def test_gitignore_is_not_applied_without_the_flag(self, project, deploy):
         (project / ".gitignore").write_text("target/\nlogs/\n")
         assert deploy(project) == BASE_FILES
+
+
+class TestDbtignore:
+    """Project-root ``.dbtignore`` is uploaded so the server-side dbt parse can
+    apply it. Other names that start with a dot are still not uploaded.
+    """
+
+    def test_project_root_dbtignore_is_uploaded(self, project, deploy, uploads):
+        contents = "models/ignored/*\n!models/ignored/c.sql\n"
+        (project / DBTIGNORE_FILENAME).write_text(contents)
+        uploaded = deploy(project)
+        assert DBTIGNORE_FILENAME in uploaded
+        assert uploaded == BASE_FILES | {DBTIGNORE_FILENAME}
+        assert uploads[DBTIGNORE_FILENAME] == contents
+        # Connector glob of dir/* skips dotfiles, so deploy PUTs this as a
+        # single file rather than relying on put_recursive's directory PUT.
+        assert DBTIGNORE_FILENAME in uploads.file_puts
+
+    def test_absent_dbtignore_leaves_upload_unchanged(self, project, deploy):
+        assert not (project / DBTIGNORE_FILENAME).exists()
+        assert deploy(project) == BASE_FILES
+
+    def test_exclude_dbtignore_skips_upload(self, project, deploy, uploads, capsys):
+        (project / DBTIGNORE_FILENAME).write_text("models/scratch.sql\n")
+        uploaded = deploy(project, exclude=[DBTIGNORE_FILENAME])
+        assert uploaded == BASE_FILES
+        assert DBTIGNORE_FILENAME not in uploads.file_puts
+        assert "Excluded 1 file" in capsys.readouterr().out
+
+    def test_other_dotfiles_are_not_uploaded(self, project, deploy):
+        (project / DBTIGNORE_FILENAME).write_text("models/scratch.sql\n")
+        (project / ".gitignore").write_text("target/\n")
+        (project / ".env").write_text("SECRET=1\n")
+        git_dir = project / ".git"
+        git_dir.mkdir()
+        (git_dir / "config").write_text("x\n")
+        nested = project / "models" / ".hidden.sql"
+        nested.write_text("select 1\n")
+        uploaded = deploy(project)
+        assert DBTIGNORE_FILENAME in uploaded
+        assert ".gitignore" not in uploaded
+        assert ".env" not in uploaded
+        assert ".git/config" not in uploaded
+        assert "models/.hidden.sql" not in uploaded
+
+    def test_nested_dbtignore_is_not_uploaded(self, project, deploy):
+        (project / "models" / DBTIGNORE_FILENAME).write_text("*.sql\n")
+        uploaded = deploy(project)
+        assert DBTIGNORE_FILENAME not in uploaded
+        assert f"models/{DBTIGNORE_FILENAME}" not in uploaded
+
+    def test_dbtignore_directory_is_not_uploaded(self, project, deploy):
+        (project / DBTIGNORE_FILENAME).mkdir()
+        (project / DBTIGNORE_FILENAME / "x").write_text("nope\n")
+        uploaded = deploy(project)
+        assert DBTIGNORE_FILENAME not in uploaded
+        assert f"{DBTIGNORE_FILENAME}/x" not in uploaded
+
+    def test_matched_files_are_still_uploaded(self, project, deploy):
+        # Local exclusion of .dbtignore-matched files is left to the
+        # server-side dbt parse once the file is present on the object.
+        (project / DBTIGNORE_FILENAME).write_text("models/scratch.sql\n")
+        uploaded = deploy(project)
+        assert "models/scratch.sql" in uploaded
+        assert DBTIGNORE_FILENAME in uploaded
 
 
 class TestExplicitExclude:

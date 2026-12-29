@@ -29,6 +29,7 @@ import yaml
 from snowflake.cli._plugins.dbt.constants import (
     AUTO_COMPILE_PROPERTY,
     DBT_PROJECTS_PROFILES_FILENAME,
+    DBTIGNORE_FILENAME,
     DEFAULT_WRITEBACK_PROPERTY,
     ENV_FILENAME,
     PROFILES_FILENAME,
@@ -415,6 +416,11 @@ class DBTManager(SqlExecutionMixin):
                     )
                     if env_yml_content is not None:
                         self._write_env_file(env_yml_content, tmp_path)
+                    # glob in copy_to_tmp_dir skips names that start with a
+                    # dot, so a project-root .dbtignore is never in tmp_path
+                    # unless we add it. Insert it before exclusions.apply so
+                    # --exclude .dbtignore can still remove it.
+                    self._copy_dbtignore_into_tmp(path, tmp_path)
                     if exclusions.active:
                         # Last step before upload, so nothing excluded is re-added.
                         excluded_count = exclusions.apply(
@@ -430,6 +436,13 @@ class DBTManager(SqlExecutionMixin):
                                 path.path, stage_name, temp_directory=tmp_path
                             )
                         )
+                    )
+                    # put_recursive batches a directory as dir/*, which the
+                    # connector expands with glob.glob. That glob also skips
+                    # dotfiles, so .dbtignore in tmp_path would not actually
+                    # reach the stage. PUT it as a single file instead.
+                    result_count += self._put_dbtignore(
+                        stage_manager, tmp_path, stage_name
                     )
                     cli_console.step(f"Copied {result_count} files")
 
@@ -873,6 +886,52 @@ class DBTManager(SqlExecutionMixin):
             target_env_file.unlink()
         with target_env_file.open(mode="w") as tfd:
             tfd.write(content)
+
+    @staticmethod
+    def _copy_dbtignore_into_tmp(source: SecurePath, tmp_path: Path) -> None:
+        """Place a project-root ``.dbtignore`` in the upload copy when present.
+
+        ``StageManager.copy_to_tmp_dir`` walks the source with ``glob``, which
+        does not match names that start with a dot. Other dotfiles (``.git``,
+        ``.gitignore``, ``.venv``, ...) stay omitted; only this file is added,
+        because the server-side dbt parse reads it from the project root.
+        Symlink-or-copy matches how the rest of the tree is staged.
+        """
+        source_file = source / DBTIGNORE_FILENAME
+        if not source_file.path.is_file():
+            return
+        dest = SecurePath(tmp_path / DBTIGNORE_FILENAME)
+        if dest.exists():
+            dest.unlink()
+        # Same symlink-or-copy as the rest of the staged tree (Windows
+        # cannot always symlink, so fall back to a copy).
+        try:
+            os.symlink(source_file.path, dest.path)
+        except OSError:
+            source_file.copy(dest.path)
+
+    @staticmethod
+    def _put_dbtignore(
+        stage_manager: StageManager, tmp_path: Path, stage_name: str
+    ) -> int:
+        """Upload ``.dbtignore`` as a single file. Returns how many files were PUT.
+
+        A directory PUT uses ``dir/*``, and the connector expands that with
+        ``glob.glob``, which skips names that start with a dot. A path with no
+        glob metacharacters is uploaded as-is, so the file actually reaches
+        the stage. No-op when exclusions already removed it, or it was absent.
+        """
+        dbtignore = tmp_path / DBTIGNORE_FILENAME
+        if not dbtignore.is_file():
+            return 0
+        rows = stage_manager.put(
+            local_path=dbtignore,
+            stage_path=stage_name,
+            overwrite=True,
+            auto_compress=False,
+            use_dict_cursor=True,
+        ).fetchall()
+        return len(rows)
 
     def get_run_log(self, query_id: str) -> str:
         """Returns the log of the finished dbt project execution ``query_id``."""

@@ -15,6 +15,9 @@
 RESULT_COLUMN_NAME = "SUCCESS"
 OUTPUT_COLUMN_NAME = "STDOUT"
 PROFILES_FILENAME = "profiles.yml"
+# Project-root ignore file. dbt reads this with gitignore semantics during parse;
+# snow dbt deploy must upload it because glob-based staging skips dotfiles.
+DBTIGNORE_FILENAME = ".dbtignore"
 # Higher-precedence profiles file. If present in --profiles-dir, this file is
 # staged in preference to profiles.yml, under its own name. Mirrors the
 # server-side DBT_PROJECTS_PROFILES_FILENAME default.
