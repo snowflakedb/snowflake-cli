@@ -24,6 +24,7 @@
 * `snow sql` accepts `-o log_file=<path>` to write CLI logs for that run to `<path>`, overriding `[cli.logs]` in `config.toml` without modifying it and enabling file logging for the run even when `save_logs = false`.
 
 ## Fixes and improvements
+* On Windows, `snow stage copy` now accepts a quoted local glob that matches multiple files without reporting unexpected extra arguments.
 * `snow stage execute` and `snow git execute` run Python files with a temporary Python stored procedure created on the Snowflake side, instead of registering one through a client-side Snowpark session. Executing Python files no longer depends on the Python version or the Snowpark package installed locally, and the procedure uses Python 3.11 on the server. Scripts run with `__name__ == "__main__"`, so code under `if __name__ == "__main__":` now runs. A package listed in `requirements.txt` that is not available in the Snowflake Anaconda channel is now reported as an error of each Python file, respecting `--on-error`, instead of aborting the command before any file runs.
 * Added support for Python 3.14.
 * `snow dbt execute` lets Snowflake decide which dbt commands it accepts, instead of checking against a list kept in the CLI. A command Snowflake doesn't support still fails as a usage error with exit code 2, but the CLI now needs a connection to find that out.
