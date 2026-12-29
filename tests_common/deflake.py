@@ -42,9 +42,14 @@ KNOWN_SERVER_ISSUE_FRAGMENTS = (
     # Connector 5 rate limit on UD Integration (GS 000645).
     "exceeded number of allowed concurrent requests",
     "HTTP 503: Service Unavailable",
+    # Snowflake transient error (e.g. Git integration 093567).
+    "Operation temporarily unavailable",
 )
 
 _sleep = time.sleep
+_REPR_ESCAPE_RE = re.compile(
+    r"\\(?:[nrt]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})"
+)
 
 
 def matches_known_server_issue(text: str) -> bool:
@@ -54,6 +59,10 @@ def matches_known_server_issue(text: str) -> bool:
     # pytest prefixes every continuation line of an exception/assertion
     # explanation with "E"; strip it so wrapped messages still match.
     text = re.sub(r"(?m)^E(?=\s)", " ", text)
+    # Assertion introspection (e.g. CommandResult repr) escapes newlines and
+    # box-drawing chars as literal \n / \u2502 sequences; replace them so
+    # wrapped words are separated only by non-word characters.
+    text = _REPR_ESCAPE_RE.sub(" ", text)
     for fragment in KNOWN_SERVER_ISSUE_FRAGMENTS:
         # Allow whitespace, punctuation, and box-drawing between words.
         regex = r"\s*[^\w]*\s*".join(re.escape(word) for word in fragment.split())

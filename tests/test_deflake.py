@@ -35,6 +35,10 @@ HTTP_429_CONCURRENT = (
     "concurrent requests. you may try again later.\"}'"
 )
 HTTP_503 = "ERROR snowflake.connector.network: 290503: HTTP 503: Service Unavailable"
+OPERATION_TEMPORARILY_UNAVAILABLE = (
+    "093567 (22023): 01c93e1e-0a1d-c3ae-0001-c1be4d22323e: "
+    "Operation temporarily unavailable."
+)
 
 
 @pytest.mark.parametrize(
@@ -43,6 +47,7 @@ HTTP_503 = "ERROR snowflake.connector.network: 290503: HTTP 503: Service Unavail
         (HTTP_429, True),
         (HTTP_429_CONCURRENT, True),
         (HTTP_503, True),
+        (OPERATION_TEMPORARILY_UNAVAILABLE, True),
         ("Exceeded maximum number of inbound queries allowed for this instance", True),
         ("GS instance is still unavailable at 2026-09-22", True),
         ("Insufficient resource during interleaved execution", True),
@@ -71,6 +76,32 @@ def test_matches_known_server_issue(text, expected):
             'E         │ ------: HTTP 429: b\'{"code":"000645","message":"exceeded number of allowed   │\n'
             "E         │ concurrent requests. you may try again later. if the problem persists,       │\n"
         ),
+        (
+            "E       assert 1 == 0\n"
+            "E         │ 093567 (22023): 01c93e1e-0a1d-c3ae-0001-c1be4d22323e: Operation temporarily  │\n"
+            "E         │ unavailable.                                                                 │\n"
+        ),
+        (
+            "E       assert 1 == 0\n"
+            "E        +  where 1 = CommandResult(exit_code=1, json=None, output="
+            '"Using existing API integration.\\n'
+            "\\u256d\\u2500 Error \\u2500\\u256e\\n"
+            "\\u2502 093567 (22023): 01c942e5-0a1d-c488-0001-c1be4d504ac2: Operation temporarily  \\u2502\\n"
+            "\\u2502 unavailable.                                                                 \\u2502\\n"
+            '\\u2570\\u2500\\u256f\\n", stderr=None).exit_code'
+        ),
+        (
+            "E       assert 1 == 0\n"
+            "E        +  where 1 = CommandResult(exit_code=1, json=None, output="
+            '"\\u2502 290429: HTTP 429: Too Many  \\u2502\\r\\n'
+            '\\u2502 Requests \\u2502\\r\\n", stderr=None).exit_code'
+        ),
+        (
+            "E       assert 1 == 0\n"
+            "E        +  where 1 = CommandResult(exit_code=1, output="
+            '"│ 093567 (22023): Operation temporarily  │\\n'
+            '│ unavailable. │\\n").exit_code'
+        ),
     ],
 )
 def test_matches_known_server_issue_across_pretty_wrapped_lines(text):
@@ -83,6 +114,7 @@ def test_matches_known_server_issue_across_pretty_wrapped_lines(text):
         (HTTP_429, TRANSIENT_MAX_RETRIES),
         (HTTP_429_CONCURRENT, TRANSIENT_MAX_RETRIES),
         (HTTP_503, TRANSIENT_MAX_RETRIES),
+        (OPERATION_TEMPORARILY_UNAVAILABLE, TRANSIENT_MAX_RETRIES),
         ("assert 1 == 0", DEFAULT_MAX_RETRIES),
     ],
 )
@@ -93,6 +125,20 @@ def test_max_retries_for_transient_vs_ordinary(text, expected):
 def test_is_known_server_issue_on_call_phase_429():
     result = TestResult("tests_integration/test_object.py::test_create")
     result.call = TestPhase(outcome="failed", longrepr=HTTP_429)
+    assert DeflakePlugin.is_known_server_issue(result) is True
+
+
+def test_is_known_server_issue_on_setup_phase_escaped_command_result():
+    result = TestResult("tests_integration/test_git.py::test_list_branches_and_tags")
+    result.setup = TestPhase(
+        outcome="failed",
+        longrepr=(
+            "E       assert 1 == 0\n"
+            "E        +  where 1 = CommandResult(exit_code=1, json=None, output="
+            '"\\u2502 093567 (22023): 01c942e5-0a1d-c488-0001-c1be4d504ac2: Operation temporarily  \\u2502\\n'
+            '\\u2502 unavailable. \\u2502\\n", stderr=None).exit_code'
+        ),
+    )
     assert DeflakePlugin.is_known_server_issue(result) is True
 
 
