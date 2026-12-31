@@ -42,7 +42,11 @@ from snowflake.cli.api.constants import (
 )
 from snowflake.cli.api.exceptions import CliError, IncompatibleParametersError
 from snowflake.cli.api.identifiers import FQN
-from snowflake.cli.api.output.types import MessageResult, QueryResult
+from snowflake.cli.api.output.types import (
+    MessageResult,
+    QueryResult,
+    VerticalQueryResult,
+)
 from snowflake.cli.api.project.util import is_valid_identifier
 
 app = SnowTyperFactory(
@@ -334,7 +338,7 @@ DESCRIBE_SUPPORTED_TYPES_MSG = f"\n\nSupported types: {', '.join(obj for obj in 
                 output=(
                     "describe function hello_function(string)\n"
                     "+---------------------------------------------------------------------\n"
-                    "| property           | value\n"
+                    "| key                | value\n"
                     "|--------------------+------------------------------------------------\n"
                     "| signature          | (NAME VARCHAR)\n"
                     "| returns            | VARCHAR(16777216)\n"
@@ -356,7 +360,7 @@ DESCRIBE_SUPPORTED_TYPES_MSG = f"\n\nSupported types: {', '.join(obj for obj in 
 def describe(
     object_type: str = ObjectArgument, object_name: FQN = NameArgument, **options
 ):
-    return QueryResult(
+    return VerticalQueryResult(
         ObjectManager().describe(object_type=object_type, fqn=object_name)
     )
 

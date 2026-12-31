@@ -30,6 +30,7 @@
 * Upgraded PyYAML from 6.0.3 to 6.0.4.
 * Upgraded pydantic from 2.12.5 to 2.14.4.
 * Shell completion for `--connection` suggests only the connection names that start with the text typed so far.
+* `snow object describe` (and the per-object `describe` commands such as `snow table describe` and `snow spcs service describe`) now prints each result row as a vertical key/value block in `TABLE` and `PLAIN` output, so objects with many columns or long values stay readable. `JSON`, `JSON_EXT` and `CSV` output is unchanged.
 
 
 # v3.36.0

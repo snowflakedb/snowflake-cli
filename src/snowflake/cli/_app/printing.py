@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import re
@@ -50,6 +51,7 @@ from snowflake.cli.api.output.types import (
     MultipleResults,
     ObjectResult,
     StreamResult,
+    VerticalQueryResult,
 )
 from snowflake.cli.api.sanitizers import sanitize_for_csv, sanitize_for_terminal
 
@@ -832,6 +834,8 @@ def print_unstructured(
     else:
         if isinstance(obj, ObjectResult):
             _print_single_table(obj, output_format)
+        elif isinstance(obj, VerticalQueryResult):
+            _print_vertical_table(obj, output_format)
         elif isinstance(obj, CollectionResult):
             _print_multiple_table_results(obj, output_format)
         else:
@@ -839,10 +843,14 @@ def print_unstructured(
 
 
 def _print_single_table(obj, output_format: OutputFormat | None = None):
+    _print_key_value_table(obj.result.items(), output_format)
+
+
+def _print_key_value_table(items, output_format: OutputFormat | None = None):
     table = _get_table(output_format)
     table.add_column("key", overflow="fold")
     table.add_column("value", overflow="fold")
-    for key, value in obj.result.items():
+    for key, value in items:
         table.add_row(
             sanitize_for_terminal(str(key)), sanitize_for_terminal(__to_str(value))
         )
@@ -852,6 +860,38 @@ def _print_single_table(obj, output_format: OutputFormat | None = None):
         unwrapped.file.flush()
         return
     _rich_print(table, flush=True)
+
+
+def _print_vertical_table(obj, output_format: OutputFormat | None = None):
+    """Print each row as a vertical key/value block, one column per line.
+
+    DESCRIBE FUNCTION and DESCRIBE PROCEDURE return one property per row in
+    property/value columns. Those rows already are key/value pairs, so they
+    are combined into a single table instead of one table per property.
+    """
+    rows = iter(obj.result)
+    first_row = next(rows, None)
+    if first_row is None:
+        _rich_print(NO_ITEMS_FOUND, end="\n\n")
+        return
+
+    columns = {name.lower(): name for name in obj.column_names}
+    if len(obj.column_names) == 2 and set(columns) == {"property", "value"}:
+        property_column = columns["property"]
+        value_column = columns["value"]
+        _print_key_value_table(
+            (
+                (row.get(property_column), row.get(value_column))
+                for row in itertools.chain((first_row,), rows)
+            ),
+            output_format,
+        )
+        return
+
+    for index, row in enumerate(itertools.chain((first_row,), rows)):
+        if index:
+            _rich_print()
+        _print_key_value_table(row.items(), output_format)
 
 
 def print_result(cmd_result: CommandResult, output_format: OutputFormat | None = None):

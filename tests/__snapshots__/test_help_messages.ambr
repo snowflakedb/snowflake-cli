@@ -9099,7 +9099,7 @@
   | Output:                                                                      |
   | describe function hello_function(string)                                     |
   | +---------------------------------------------------------------------       |
-  | | property           | value                                                 |
+  | | key                | value                                                 |
   | |--------------------+------------------------------------------------       |
   | | signature          | (NAME VARCHAR)                                        |
   | | returns            | VARCHAR(16777216)                                     |

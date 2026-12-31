@@ -173,6 +173,15 @@ class QueryResult(CollectionResult):
         return self._query
 
 
+class VerticalQueryResult(QueryResult):
+    """A query result rendered as key/value blocks in human-readable formats.
+
+    Each row is shown on its own, with one column per line, instead of as a
+    wide horizontal table. JSON, JSON_EXT and CSV outputs are unchanged: they
+    keep returning one object per row.
+    """
+
+
 class SingleQueryResult(ObjectResult):
     def __init__(self, cursor: SnowflakeCursor):
         super().__init__(element=self._prepare_payload(cursor))
