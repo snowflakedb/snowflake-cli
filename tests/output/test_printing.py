@@ -38,6 +38,7 @@ from snowflake.cli.api.output.types import (
     QueryResult,
     SingleQueryResult,
     StreamResult,
+    VerticalQueryResult,
 )
 
 from tests.testing_utils.conversion import get_output, get_output_as_json
@@ -305,6 +306,119 @@ def test_print_multi_results_table(capsys, _multiple_results):
     +---------------------------------------------------------------------+
     """
     )
+
+
+def test_vertical_query_result_prints_one_key_value_block_per_row(capsys, mock_cursor):
+    output_data = VerticalQueryResult(
+        mock_cursor(
+            columns=["name", "type", "kind", "comment", "expression"],
+            rows=[
+                (
+                    "ID",
+                    "NUMBER(38,0)",
+                    "COLUMN",
+                    "A comment that is much longer than the others",
+                    None,
+                ),
+                ("NAME", "VARCHAR(100)", "COLUMN", "", None),
+            ],
+        )
+    )
+
+    print_result(output_data, output_format=OutputFormat.TABLE)
+
+    assert get_output(capsys) == dedent(
+        """\
+    +------------------------------------------------------------+
+    | key        | value                                         |
+    |------------+-----------------------------------------------|
+    | name       | ID                                            |
+    | type       | NUMBER(38,0)                                  |
+    | kind       | COLUMN                                        |
+    | comment    | A comment that is much longer than the others |
+    | expression | None                                          |
+    +------------------------------------------------------------+
+
+    +---------------------------+
+    | key        | value        |
+    |------------+--------------|
+    | name       | NAME         |
+    | type       | VARCHAR(100) |
+    | kind       | COLUMN       |
+    | comment    |              |
+    | expression | None         |
+    +---------------------------+
+    """
+    )
+
+
+def test_vertical_query_result_combines_property_value_rows(capsys, mock_cursor):
+    output_data = VerticalQueryResult(
+        mock_cursor(
+            columns=["property", "value"],
+            rows=[("signature", "(NAME VARCHAR)"), ("body", None)],
+        )
+    )
+
+    print_result(output_data, output_format=OutputFormat.TABLE)
+
+    assert get_output(capsys) == dedent(
+        """\
+    +----------------------------+
+    | key       | value          |
+    |-----------+----------------|
+    | signature | (NAME VARCHAR) |
+    | body      | None           |
+    +----------------------------+
+    """
+    )
+
+
+def test_vertical_query_result_with_no_rows_prints_no_data(capsys, mock_cursor):
+    output_data = VerticalQueryResult(mock_cursor(columns=["name"], rows=[]))
+
+    print_result(output_data, output_format=OutputFormat.TABLE)
+
+    assert get_output(capsys) == "No data\n\n"
+
+
+def test_vertical_query_result_plain_output_is_borderless(capsys, mock_cursor):
+    output_data = VerticalQueryResult(
+        mock_cursor(columns=["name", "type"], rows=[("ID", "NUMBER")])
+    )
+
+    print_result(output_data, output_format=OutputFormat.PLAIN)
+
+    assert get_output(capsys) == "key   value \nname  ID    \ntype  NUMBER\n"
+
+
+@pytest.mark.parametrize(
+    "output_format", (OutputFormat.JSON, OutputFormat.JSON_EXT, OutputFormat.CSV)
+)
+def test_vertical_query_result_keeps_structured_output(
+    output_format, capsys, mock_cursor
+):
+    output_data = VerticalQueryResult(
+        mock_cursor(
+            columns=["name", "type", "kind"],
+            rows=[("ID", "NUMBER", "COLUMN"), ("NAME", "VARCHAR", "COLUMN")],
+        )
+    )
+
+    print_result(output_data, output_format=output_format)
+
+    output = get_output(capsys)
+    if output_format is OutputFormat.CSV:
+        assert output.splitlines() == [
+            "name,type,kind",
+            "ID,NUMBER,COLUMN",
+            "NAME,VARCHAR,COLUMN",
+        ]
+    else:
+        assert json.loads(output) == [
+            {"name": "ID", "type": "NUMBER", "kind": "COLUMN"},
+            {"name": "NAME", "type": "VARCHAR", "kind": "COLUMN"},
+        ]
 
 
 def _nested_results_that_switch_to_plain(wrapper, manager):

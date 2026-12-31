@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 from tempfile import NamedTemporaryFile
 from unittest import mock
 
@@ -187,9 +188,7 @@ def test_invalid_scope_validate(object_type, input_scope, input_name, expected_m
 
 @mock.patch("snowflake.connector")
 @pytest.mark.parametrize("object_type, object_name", DESCRIBE_TEST_OBJECTS)
-def test_describe(
-    mock_connector, object_type, object_name, mock_cursor, runner, os_agnostic_snapshot
-):
+def test_describe(mock_connector, object_type, object_name, mock_cursor, runner):
     mock_connector.connect.return_value.execute_stream.return_value = (
         None,
         mock_cursor(
@@ -199,7 +198,56 @@ def test_describe(
     )
     result = runner.invoke(["object", "describe", object_type, object_name])
     assert result.exit_code == 0, result.output
-    assert result.output == os_agnostic_snapshot
+    compact = "".join(result.output.split())
+    # Every DESCRIBE row is printed as its own key/value block.
+    assert compact.count("|key|value|") == 2
+    assert "|name|type|kind|" not in compact
+    for key, value in (
+        ("name", "ID"),
+        ("type", "NUMBER(38,0"),
+        ("kind", "COLUMN"),
+        ("name", "NAME"),
+        ("type", "VARCHAR(100"),
+    ):
+        assert f"|{key}|{value}|" in compact
+
+
+@mock.patch("snowflake.connector")
+def test_describe_json_output_is_unchanged(mock_connector, mock_cursor, runner):
+    mock_connector.connect.return_value.execute_stream.return_value = (
+        None,
+        mock_cursor(
+            rows=[("ID", "NUMBER(38,0", "COLUMN")],
+            columns=["name", "type", "kind"],
+        ),
+    )
+    result = runner.invoke(
+        ["object", "describe", "table", "table_example", "--format", "json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == [
+        {"name": "ID", "type": "NUMBER(38,0", "kind": "COLUMN"}
+    ]
+
+
+@mock.patch("snowflake.connector")
+def test_describe_csv_output_is_unchanged(mock_connector, mock_cursor, runner):
+    mock_connector.connect.return_value.execute_stream.return_value = (
+        None,
+        mock_cursor(
+            rows=[("ID", "NUMBER", "COLUMN"), ("NAME", "VARCHAR", "COLUMN")],
+            columns=["name", "type", "kind"],
+        ),
+    )
+    result = runner.invoke(
+        ["spcs", "compute-pool", "describe", "pool_example", "--format", "csv"]
+    )
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "name,type,kind",
+        "ID,NUMBER,COLUMN",
+        "NAME,VARCHAR,COLUMN",
+    ]
 
 
 @mock.patch("snowflake.connector")
